@@ -18,7 +18,7 @@ import * as dotenv from 'dotenv';
 dotenv.config({ path: '.env.local' });
 
 // Derive project ref from NEXT_PUBLIC_SUPABASE_URL — never hardcode it in source.
-// e.g. https://qyjhicibrciqcznsdevk.supabase.co → qyjhicibrciqcznsdevk
+// e.g. https://<your-project-ref>.supabase.co -> <your-project-ref>
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL ?? '';
 const PROJECT_REF = new URL(supabaseUrl).hostname.split('.')[0];
 if (!PROJECT_REF) throw new Error('NEXT_PUBLIC_SUPABASE_URL is not set in .env.local');

@@ -7,17 +7,35 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
-    "test": "node --experimental-strip-types --test test/phase4-financial-intelligence.test.ts test/production-release-gate.test.ts test/financial-logic.test.ts test/ai-chat-reliability.test.ts test/security-hardening.test.ts test/task3c-security-hardening.test.ts test/ledger-foundation.test.ts test/ledger-migration.test.ts test/ledger-cutover.test.ts test/ledger-bypass-fix.test.ts test/ledger-production-integrity.test.ts test/task4e-final-gate.test.ts test/people-ledger.test.ts test/remote-security-audit.test.ts test/loans-ledger.test.ts test/dashboard-analytics-ledger.test.ts test/receivables-payables-ledger.test.ts test/ai-financial-actions.test.ts test/forensic-remediation.test.ts test/forensic-remediation-v2.test.ts test/ai-capability-matrix.test.ts test/rpc-caller-authorization.test.ts test/account-creation-forensic.test.ts test/user-data-reset.test.ts test/final-gate-user-data-reset.test.ts test/p1-remediation-pass.test.ts test/ux-remediation-pass.test.ts test/consolidated-remediation.test.ts test/final-p3-hardening.test.ts test/security/01-auth-tenant-isolation.test.ts test/security/02-rls-database-policies.test.ts test/security/03-rpc-authorization.test.ts test/security/04-financial-invariants.test.ts test/security/05-race-conditions-concurrency.test.ts test/security/06-ai-security-prompt-injection.test.ts test/security/07-storage-document-security.test.ts test/security/08-nextjs-endpoints-headers.test.ts test/security/09-account-investment-loan-logic.test.ts test/security/10-reconciliation-audit-log.test.ts test/security/11-admin-access-control.test.ts test/remediation-regression.test.ts test/security/12-idor-multi-user.test.ts test/security/13-notifications-ai-hardening.test.ts test/security/14-rate-limit-financial-invariants.test.ts test/remediation-final.test.ts test/security/p1-001-admin-fail-closed.test.ts test/security/p1-002-credential-isolation.test.ts test/final-release-gate-validation.test.ts test/hardening-and-seo-remediation.test.ts",
+    "test": "node --experimental-strip-types --test test/phase4-financial-intelligence.test.ts test/production-release-gate.test.ts test/financial-logic.test.ts test/ai-chat-reliability.test.ts test/security-hardening.test.ts test/task3c-security-hardening.test.ts test/ledger-foundation.test.ts test/ledger-migration.test.ts test/ledger-cutover.test.ts test/ledger-bypass-fix.test.ts test/ledger-production-integrity.test.ts test/task4e-final-gate.test.ts test/people-ledger.test.ts test/remote-security-audit.test.ts test/loans-ledger.test.ts test/dashboard-analytics-ledger.test.ts test/receivables-payables-ledger.test.ts test/ai-financial-actions.test.ts test/forensic-remediation.test.ts test/forensic-remediation-v2.test.ts test/ai-capability-matrix.test.ts test/rpc-caller-authorization.test.ts test/account-creation-forensic.test.ts test/user-data-reset.test.ts test/final-gate-user-data-reset.test.ts test/p1-remediation-pass.test.ts test/ux-remediation-pass.test.ts test/consolidated-remediation.test.ts test/final-p3-hardening.test.ts test/security/01-auth-tenant-isolation.test.ts test/security/02-rls-database-policies.test.ts test/security/03-rpc-authorization.test.ts test/security/04-financial-invariants.test.ts test/security/05-race-conditions-concurrency.test.ts test/security/06-ai-security-prompt-injection.test.ts test/security/07-storage-document-security.test.ts test/security/08-nextjs-endpoints-headers.test.ts test/security/09-account-investment-loan-logic.test.ts test/security/10-reconciliation-audit-log.test.ts test/security/11-admin-access-control.test.ts test/remediation-regression.test.ts test/security/12-idor-multi-user.test.ts test/security/13-notifications-ai-hardening.test.ts test/security/14-rate-limit-financial-invariants.test.ts test/remediation-final.test.ts test/security/p1-001-admin-fail-closed.test.ts test/security/p1-002-credential-isolation.test.ts test/final-release-gate-validation.test.ts test/hardening-and-seo-remediation.test.ts test/layer1-db-infra-integrity.test.ts test/layer2-web-nav-and-mobile-prep.test.ts test/layer3-native-bridge.test.ts test/layer4-mobile-ux-and-deep-links.test.ts test/layer5-capacitor-scaffolding.test.ts test/layer6-android-build.test.ts test/layer7-ios-readiness.test.ts",
     "test:security": "node --experimental-strip-types --test test/security/01-auth-tenant-isolation.test.ts test/security/02-rls-database-policies.test.ts test/security/03-rpc-authorization.test.ts test/security/04-financial-invariants.test.ts test/security/05-race-conditions-concurrency.test.ts test/security/06-ai-security-prompt-injection.test.ts test/security/07-storage-document-security.test.ts test/security/08-nextjs-endpoints-headers.test.ts test/security/09-account-investment-loan-logic.test.ts test/security/10-reconciliation-audit-log.test.ts test/security/11-admin-access-control.test.ts test/security/12-idor-multi-user.test.ts test/security/13-notifications-ai-hardening.test.ts test/security/14-rate-limit-financial-invariants.test.ts test/security/p1-001-admin-fail-closed.test.ts test/security/p1-002-credential-isolation.test.ts",
     "test:user-reset": "node --experimental-strip-types --test test/user-data-reset.test.ts test/final-gate-user-data-reset.test.ts",
     "test:remediation": "node --experimental-strip-types --test test/remediation-final.test.ts test/security/12-idor-multi-user.test.ts test/security/13-notifications-ai-hardening.test.ts test/security/14-rate-limit-financial-invariants.test.ts",
     "playwright:e2e": "playwright test",
     "playwright:e2e:headed": "playwright test --headed",
+    "cap:sync": "npx cap sync android",
+    "mobile:assets": "node scripts/generate-mobile-assets.mjs && npx capacitor-assets generate --android --ios --iconBackgroundColor '#09090b' --iconBackgroundColorDark '#09090b' --splashBackgroundColor '#faf6f1' --splashBackgroundColorDark '#0a0a0e'",
+    "android:build:debug": "node scripts/build-android.mjs assembleDebug",
+    "android:build:release": "node scripts/build-android.mjs assembleRelease",
+    "android:bundle": "node scripts/build-android.mjs bundleRelease",
+    "android:test": "node scripts/build-android.mjs testDebugUnitTest",
     "test:all": "npm run test && npm run lint && npm run build"
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.44",
     "@ai-sdk/react": "^4.0.69",
+    "@capacitor/android": "^9.2.0",
+    "@capacitor/app": "^9.0.2",
+    "@capacitor/core": "^9.2.0",
+    "@capacitor/filesystem": "^9.0.0",
+    "@capacitor/haptics": "^9.0.0",
+    "@capacitor/ios": "^9.2.0",
+    "@capacitor/local-notifications": "^9.0.0",
+    "@capacitor/network": "^9.0.2",
+    "@capacitor/share": "^9.0.2",
+    "@capacitor/splash-screen": "^9.0.2",
+    "@capacitor/status-bar": "^9.0.2",
+    "@capgo/capacitor-native-biometric": "^9.0.1",
     "@google/genai": "^2.17.1",
     "@hookform/resolvers": "^5.8.0",
     "@radix-ui/react-avatar": "^1.2.6",
@@ -54,7 +72,7 @@
     "next": "^16.3.1",
     "next-themes": "^0.4.6",
     "nextjs-toploader": "^3.9.17",
-    "papaparse": "^5.6.0",
+    "papaparse": "^5.7.1",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "react-hook-form": "^7.85.0",
@@ -66,8 +84,10 @@
     "zustand": "^5.0.15"
   },
   "devDependencies": {
+    "@capacitor/assets": "^4.0.0",
+    "@capacitor/cli": "^9.2.0",
     "@eslint/eslintrc": "^3.3.6",
-    "@playwright/test": "^1.65.2",
+    "@playwright/test": "^1.66.0",
     "@tailwindcss/postcss": "^4.3.3",
     "@types/node": "^26.2.0",
     "@types/papaparse": "^5.5.2",
@@ -81,6 +101,7 @@
   },
   "overrides": {
     "uuid": "^11.1.1",
-    "glob": ">=14.0.6"
+    "glob": ">=14.0.6",
+    "protobufjs": ">=7.6.6"
   }
 }

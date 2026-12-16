@@ -15,7 +15,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 loadEnv({ path: join(__dirname, '..', '.env.local') });
 
 // Derive project ref from NEXT_PUBLIC_SUPABASE_URL — never hardcode it in source.
-// e.g. https://qyjhicibrciqcznsdevk.supabase.co → qyjhicibrciqcznsdevk
+// e.g. https://<your-project-ref>.supabase.co -> <your-project-ref>
 const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL ?? '';
 if (!supabaseUrl) throw new Error('NEXT_PUBLIC_SUPABASE_URL is not set in .env.local');
 const PROJECT_REF = new URL(supabaseUrl).hostname.split('.')[0];
