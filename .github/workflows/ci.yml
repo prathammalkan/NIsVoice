@@ -28,6 +28,7 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npx tsc --noEmit --incremental false
+      - run: npm run test:check-entrypoints
       - run: npm test
       - name: Production build check
         env:

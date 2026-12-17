@@ -1,6 +1,6 @@
 # NisFlow Finance
 
-[![CI](https://github.com/prathammalkan/Nisflow-Finance/actions/workflows/ci.yml/badge.svg)](https://github.com/prathammalkan/Nisflow-Finance/actions/workflows/ci.yml)
+[![CI](https://github.com/prathammalkan/NIsVoice/actions/workflows/ci.yml/badge.svg)](https://github.com/prathammalkan/NIsVoice/actions/workflows/ci.yml)
 [![Live Production](https://img.shields.io/badge/Live-Vercel-000000?style=flat-square&logo=vercel)](https://nisflow-finance.vercel.app)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
 [![Security Policy](https://img.shields.io/badge/Security-Policy-green.svg?style=flat-square)](./SECURITY.md)
@@ -9,6 +9,22 @@
 
 **Live Production:** https://nisflow-finance.vercel.app  
 **Core Public Surfaces:** `/` (Overview) · `/pricing` · `/tools/tax-calculator` · `/tools/upi-limits` · `/privacy` · `/terms`
+
+---
+
+## Try the ledger without an account
+
+NisFlow is a personal finance app for India. This repository is named `NIsVoice` on GitHub. To review the accounting logic without connecting a bank, creating an account, or supplying Supabase credentials, run the local example suite:
+
+```bash
+# Node.js 24
+npm ci
+npm run test:demo
+```
+
+[Ledger tests](test/ledger-foundation.test.ts) show that journals with equal debit and credit totals pass, while unbalanced entries are rejected. [Finance tests](test/financial-logic.test.ts) show that ambiguous bank matches are sent for review rather than auto-matched. These examples use synthetic data and don't exercise a live account, banking connection or database.
+
+For the application architecture and how balance, journal and reconciliation data fit together, see [the architecture guide](docs/ARCHITECTURE.md).
 
 ---
 
@@ -90,7 +106,7 @@ Detailed system specs live under [`docs/`](./docs/):
 ## Local Setup & Verification Steps
 
 ```bash
-git clone https://github.com/prathammalkan/Nisflow-Finance.git
+git clone https://github.com/prathammalkan/NIsVoice.git
 cd Nisflow-Finance
 npm ci
 cp .env.example .env.local
