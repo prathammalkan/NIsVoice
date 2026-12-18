@@ -1,0 +1,1250 @@
+import { normalizePersonKey } from './ledger-math.ts';
+import {
+  decryptWithPassphrase,
+  encryptWithPassphrase,
+  sanitizeParsedJsonTree,
+  SnapshotStrictSchema,
+  type EncryptedEnvelope,
+} from './security.ts';
+import {
+  cloneSnapshot,
+  createEmptySnapshot,
+  IndexedDbStorageDriver,
+  validateSnapshotShape,
+  type NisVoiceSettings,
+  type NisVoiceSnapshot,
+  type StorageDriver,
+} from './storage.ts';
+import type {
+  CaptureDrop,
+  GroupExpenseEntry,
+  IouEntry,
+  ParsedActionDraft,
+  RecurringEvent,
+  ReminderEntry,
+  SpendEntry,
+  TripGroup,
+  VaultNote,
+} from './types.ts';
+
+function generateLocalId(prefix: string): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID().slice(0, 12)}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export interface SearchHits {
+  spends: SpendEntry[];
+  ious: IouEntry[];
+  reminders: ReminderEntry[];
+  notes: VaultNote[];
+}
+
+export interface BackupEnvelope {
+  app: 'NisVoice';
+  schemaVersion: 1;
+  exportedAt: string;
+  snapshot: NisVoiceSnapshot;
+}
+
+export interface CommittedDropResult {
+  drop: CaptureDrop;
+  spends: SpendEntry[];
+  ious: IouEntry[];
+  reminders: ReminderEntry[];
+  notes: VaultNote[];
+}
+
+export interface UndoDropResult {
+  dropId: string;
+  cancelledNotificationIds: number[];
+  removedCount: number;
+}
+
+export type StoreListener = (snapshot: NisVoiceSnapshot) => void;
+
+export class NisVoiceStore {
+  private driver: StorageDriver;
+  private snapshot: NisVoiceSnapshot;
+  private hydrated = false;
+  private listeners = new Set<StoreListener>();
+
+  constructor(driver?: StorageDriver, initial?: NisVoiceSnapshot) {
+    this.driver = driver ?? new IndexedDbStorageDriver();
+    this.snapshot = initial ? cloneSnapshot(initial) : createEmptySnapshot();
+  }
+
+  getSnapshot(): NisVoiceSnapshot {
+    return this.snapshot;
+  }
+
+  isHydrated(): boolean {
+    return this.hydrated;
+  }
+
+  subscribe(listener: StoreListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emitAndPersist(): Promise<void> {
+    this.snapshot = {
+      ...this.snapshot,
+      updatedAt: new Date().toISOString(),
+    };
+    const current = this.snapshot;
+    for (const listener of this.listeners) {
+      listener(current);
+    }
+    return this.driver.save(current);
+  }
+
+  wipeMemoryForLock(publicSettings: Partial<NisVoiceSettings>): void {
+    const stub = createEmptySnapshot();
+    stub.settings = {
+      ...stub.settings,
+      ...publicSettings,
+      geminiApiKey: '',
+      cloudSyncPassphrase: '',
+    };
+    this.snapshot = stub;
+    for (const listener of this.listeners) {
+      listener(this.snapshot);
+    }
+  }
+
+  async clearDeletedTombstones(idsToRemove: string[]): Promise<void> {
+    if (idsToRemove.length === 0) return;
+    const removeSet = new Set(idsToRemove);
+    const remaining = (this.snapshot.deletedItemIds ?? []).filter(
+      (id) => !removeSet.has(id)
+    );
+    if (remaining.length === (this.snapshot.deletedItemIds ?? []).length) return;
+    this.snapshot = {
+      ...this.snapshot,
+      deletedItemIds: remaining,
+    };
+    await this.emitAndPersist();
+  }
+
+  async hydrate(): Promise<NisVoiceSnapshot> {
+    const loaded = await this.driver.load();
+    if (loaded) {
+      this.snapshot = loaded;
+    }
+    this.hydrated = true;
+    for (const listener of this.listeners) {
+      listener(this.snapshot);
+    }
+    return this.snapshot;
+  }
+
+  async commitDrop(
+    rawText: string,
+    drafts: ParsedActionDraft[],
+    source: 'voice' | 'text' | 'ai' = 'text',
+    now: Date = new Date()
+  ): Promise<CommittedDropResult> {
+    const dropId = generateLocalId('drop');
+    const createdAt = now.toISOString();
+
+    const newSpends: SpendEntry[] = [];
+    const newIous: IouEntry[] = [];
+    const newReminders: ReminderEntry[] = [];
+    const newNotes: VaultNote[] = [];
+
+    const activeCurrency = this.snapshot.settings.currency ?? 'INR';
+
+    for (const draft of drafts) {
+      if (draft.kind === 'spend') {
+        newSpends.push({
+          id: generateLocalId('sp'),
+          dropId,
+          title: draft.title,
+          amount: draft.amount,
+          currency: activeCurrency,
+          direction: draft.direction,
+          category: draft.category,
+          paymentMode: draft.paymentMode,
+          occurredAt: draft.occurredAt,
+          rawClause: draft.rawClause,
+        });
+      } else if (draft.kind === 'iou') {
+        newIous.push({
+          id: generateLocalId('iou'),
+          dropId,
+          person: draft.person,
+          personKey: normalizePersonKey(draft.person),
+          direction: draft.direction,
+          amount: draft.amount,
+          currency: activeCurrency,
+          note: draft.note,
+          settled: false,
+          createdAt,
+          rawClause: draft.rawClause,
+        });
+      } else if (draft.kind === 'reminder') {
+        newReminders.push({
+          id: generateLocalId('rem'),
+          dropId,
+          title: draft.title,
+          kind: draft.reminderKind,
+          dueAt: draft.dueAt,
+          duePrecision: draft.duePrecision,
+          alertOffsetsHours: [...draft.alertOffsetsHours],
+          completed: false,
+          createdAt,
+          notificationIds: [],
+          rawClause: draft.rawClause,
+        });
+      } else if (draft.kind === 'note') {
+        newNotes.push({
+          id: generateLocalId('note'),
+          dropId,
+          content: draft.content,
+          tags: [...draft.tags],
+          pinned: false,
+          createdAt,
+          rawClause: draft.rawClause,
+        });
+      }
+    }
+
+    const drop: CaptureDrop = {
+      id: dropId,
+      rawText: rawText.trim(),
+      source,
+      createdAt,
+      spendIds: newSpends.map((s) => s.id),
+      iouIds: newIous.map((i) => i.id),
+      reminderIds: newReminders.map((r) => r.id),
+      noteIds: newNotes.map((n) => n.id),
+    };
+
+    this.snapshot = {
+      ...this.snapshot,
+      spends: [...newSpends, ...this.snapshot.spends],
+      ious: [...newIous, ...this.snapshot.ious],
+      reminders: [...newReminders, ...this.snapshot.reminders],
+      notes: [...newNotes, ...this.snapshot.notes],
+      drops: [drop, ...this.snapshot.drops].slice(0, 150),
+    };
+
+    await this.emitAndPersist();
+    return {
+      drop,
+      spends: newSpends,
+      ious: newIous,
+      reminders: newReminders,
+      notes: newNotes,
+    };
+  }
+
+  async attachReminderNotificationIds(
+    reminderId: string,
+    notificationIds: number[]
+  ): Promise<void> {
+    let changed = false;
+    this.snapshot = {
+      ...this.snapshot,
+      reminders: this.snapshot.reminders.map((rem) => {
+        if (rem.id !== reminderId) return rem;
+        changed = true;
+        return { ...rem, notificationIds: [...notificationIds] };
+      }),
+    };
+    if (changed) await this.emitAndPersist();
+  }
+
+  async undoDrop(dropId: string): Promise<UndoDropResult> {
+    const drop = this.snapshot.drops.find((d) => d.id === dropId);
+    if (!drop) {
+      return { dropId, cancelledNotificationIds: [], removedCount: 0 };
+    }
+
+    const spendSet = new Set(drop.spendIds);
+    const iouSet = new Set(drop.iouIds);
+    const remSet = new Set(drop.reminderIds);
+    const noteSet = new Set(drop.noteIds);
+
+    const cancelledNotificationIds: number[] = [];
+    for (const rem of this.snapshot.reminders) {
+      if (remSet.has(rem.id)) {
+        cancelledNotificationIds.push(...rem.notificationIds);
+      }
+    }
+
+    const beforeTotal =
+      this.snapshot.spends.length +
+      this.snapshot.ious.length +
+      this.snapshot.reminders.length +
+      this.snapshot.notes.length;
+
+    const spends = this.snapshot.spends.filter((s) => !spendSet.has(s.id));
+    const ious = this.snapshot.ious.filter((i) => !iouSet.has(i.id));
+    const reminders = this.snapshot.reminders.filter((r) => !remSet.has(r.id));
+    const notes = this.snapshot.notes.filter((n) => !noteSet.has(n.id));
+    const drops = this.snapshot.drops.filter((d) => d.id !== dropId);
+
+    const afterTotal =
+      spends.length + ious.length + reminders.length + notes.length;
+
+    const removedIds = [
+      ...drop.spendIds,
+      ...drop.iouIds,
+      ...drop.reminderIds,
+      ...drop.noteIds,
+      drop.id,
+    ];
+    const deletedItemIds = Array.from(
+      new Set([...removedIds, ...(this.snapshot.deletedItemIds ?? [])])
+    ).slice(0, 500);
+
+    this.snapshot = {
+      ...this.snapshot,
+      spends,
+      ious,
+      reminders,
+      notes,
+      drops,
+      deletedItemIds,
+    };
+
+    await this.emitAndPersist();
+    return {
+      dropId,
+      cancelledNotificationIds,
+      removedCount: Math.max(0, beforeTotal - afterTotal),
+    };
+  }
+
+  async toggleReminderComplete(reminderId: string): Promise<number[]> {
+    let cancelledIds: number[] = [];
+    const nowIso = new Date().toISOString();
+    this.snapshot = {
+      ...this.snapshot,
+      reminders: this.snapshot.reminders.map((rem) => {
+        if (rem.id !== reminderId) return rem;
+        const nextCompleted = !rem.completed;
+        if (nextCompleted) {
+          cancelledIds = [...rem.notificationIds];
+        }
+        return {
+          ...rem,
+          completed: nextCompleted,
+          completedAt: nextCompleted ? nowIso : undefined,
+        };
+      }),
+    };
+    await this.emitAndPersist();
+    return cancelledIds;
+  }
+
+  async settlePerson(personKey: string): Promise<number> {
+    const normalized = normalizePersonKey(personKey);
+    const nowIso = new Date().toISOString();
+    let settledCount = 0;
+
+    this.snapshot = {
+      ...this.snapshot,
+      ious: this.snapshot.ious.map((iou) => {
+        if (iou.settled) return iou;
+        if ((iou.personKey || normalizePersonKey(iou.person)) !== normalized) {
+          return iou;
+        }
+        settledCount += 1;
+        return {
+          ...iou,
+          settled: true,
+          settledAt: nowIso,
+        };
+      }),
+    };
+
+    if (settledCount > 0) await this.emitAndPersist();
+    return settledCount;
+  }
+
+  async toggleIouSettled(iouId: string): Promise<void> {
+    const nowIso = new Date().toISOString();
+    this.snapshot = {
+      ...this.snapshot,
+      ious: this.snapshot.ious.map((iou) => {
+        if (iou.id !== iouId) return iou;
+        const nextSettled = !iou.settled;
+        return {
+          ...iou,
+          settled: nextSettled,
+          settledAt: nextSettled ? nowIso : undefined,
+        };
+      }),
+    };
+    await this.emitAndPersist();
+  }
+
+  async toggleNotePinned(noteId: string): Promise<void> {
+    this.snapshot = {
+      ...this.snapshot,
+      notes: this.snapshot.notes.map((n) =>
+        n.id === noteId ? { ...n, pinned: !n.pinned } : n
+      ),
+    };
+    await this.emitAndPersist();
+  }
+
+  async updateSpend(updated: SpendEntry): Promise<void> {
+    const exists = this.snapshot.spends.some((s) => s.id === updated.id);
+    this.snapshot = {
+      ...this.snapshot,
+      spends: exists
+        ? this.snapshot.spends.map((s) => (s.id === updated.id ? updated : s))
+        : [updated, ...this.snapshot.spends],
+    };
+    await this.emitAndPersist();
+  }
+
+  async updateIou(updated: IouEntry): Promise<void> {
+    const normalized: IouEntry = {
+      ...updated,
+      personKey: normalizePersonKey(updated.person),
+    };
+    const exists = this.snapshot.ious.some((i) => i.id === normalized.id);
+    this.snapshot = {
+      ...this.snapshot,
+      ious: exists
+        ? this.snapshot.ious.map((i) => (i.id === normalized.id ? normalized : i))
+        : [normalized, ...this.snapshot.ious],
+    };
+    await this.emitAndPersist();
+  }
+
+  async updateReminder(updated: ReminderEntry): Promise<void> {
+    const exists = this.snapshot.reminders.some((r) => r.id === updated.id);
+    this.snapshot = {
+      ...this.snapshot,
+      reminders: exists
+        ? this.snapshot.reminders.map((r) => (r.id === updated.id ? updated : r))
+        : [updated, ...this.snapshot.reminders],
+    };
+    await this.emitAndPersist();
+  }
+
+  async createTripGroup(
+    name: string,
+    dateRange: string,
+    members: string[]
+  ): Promise<TripGroup> {
+    const group: TripGroup = {
+      id: generateLocalId('grp'),
+      name: name.trim(),
+      dateRange: dateRange.trim() || `${members.length} Friends`,
+      members: members.map((m) => m.trim()).filter(Boolean),
+      expenses: [],
+      settledPathKeys: [],
+      updatedAt: new Date().toISOString(),
+    };
+    this.snapshot = {
+      ...this.snapshot,
+      tripGroups: [group, ...(this.snapshot.tripGroups ?? [])],
+    };
+    await this.emitAndPersist();
+    return group;
+  }
+
+  async addGroupExpense(
+    groupId: string,
+    expense: Omit<GroupExpenseEntry, 'id'>
+  ): Promise<void> {
+    const entry: GroupExpenseEntry = {
+      ...expense,
+      id: generateLocalId('ge'),
+    };
+    const nowIso = new Date().toISOString();
+    this.snapshot = {
+      ...this.snapshot,
+      tripGroups: (this.snapshot.tripGroups ?? []).map((g) =>
+        g.id === groupId
+          ? {
+              ...g,
+              expenses: [entry, ...g.expenses],
+              updatedAt: nowIso,
+            }
+          : g
+      ),
+    };
+    await this.emitAndPersist();
+  }
+
+  async toggleGroupSettlementPath(
+    groupId: string,
+    pathKey: string
+  ): Promise<void> {
+    const nowIso = new Date().toISOString();
+    this.snapshot = {
+      ...this.snapshot,
+      tripGroups: (this.snapshot.tripGroups ?? []).map((g) => {
+        if (g.id !== groupId) return g;
+        const current = g.settledPathKeys ?? [];
+        const next = current.includes(pathKey)
+          ? current.filter((k) => k !== pathKey)
+          : [...current, pathKey];
+        return { ...g, settledPathKeys: next, updatedAt: nowIso };
+      }),
+    };
+    await this.emitAndPersist();
+  }
+
+  async addRecurringEvent(
+    event: Omit<RecurringEvent, 'id' | 'createdAt'>,
+    now: Date = new Date()
+  ): Promise<RecurringEvent> {
+    const created: RecurringEvent = {
+      ...event,
+      id: generateLocalId('rec'),
+      createdAt: now.toISOString(),
+    };
+    this.snapshot = {
+      ...this.snapshot,
+      recurringEvents: [created, ...(this.snapshot.recurringEvents ?? [])],
+    };
+    await this.emitAndPersist();
+    return created;
+  }
+
+  async deleteRecurringEvent(id: string): Promise<void> {
+    const deletedItemIds = Array.from(
+      new Set([id, ...(this.snapshot.deletedItemIds ?? [])])
+    ).slice(0, 500);
+    this.snapshot = {
+      ...this.snapshot,
+      recurringEvents: (this.snapshot.recurringEvents ?? []).filter(
+        (r) => r.id !== id
+      ),
+      deletedItemIds,
+    };
+    await this.emitAndPersist();
+  }
+
+  async seedDemoWorkspace(now: Date = new Date()): Promise<ReminderEntry[]> {
+    const dayAt = (offsetDays: number, hour: number, min = 0) =>
+      new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + offsetDays,
+        hour,
+        min,
+        0,
+        0
+      ).toISOString();
+
+    const demoSpends: SpendEntry[] = [
+      {
+        id: 'sp-demo-1',
+        dropId: 'dr-demo-1',
+        title: 'Petrol (HP Pump)',
+        amount: 240,
+        currency: 'INR',
+        direction: 'expense',
+        category: 'Transport & Fuel',
+        paymentMode: 'upi',
+        occurredAt: dayAt(0, 9, 15),
+        rawClause: 'Paid 240 petrol via UPI',
+      },
+      {
+        id: 'sp-demo-2',
+        dropId: 'dr-demo-1',
+        title: 'Filter Coffee & Poha',
+        amount: 185,
+        currency: 'INR',
+        direction: 'expense',
+        category: 'Food & Dining',
+        paymentMode: 'upi',
+        occurredAt: dayAt(0, 8, 40),
+        rawClause: 'Filter coffee & poha 185',
+      },
+      {
+        id: 'sp-demo-3',
+        dropId: 'dr-demo-2',
+        title: 'Zepto Fresh Groceries',
+        amount: 860,
+        currency: 'INR',
+        direction: 'expense',
+        category: 'Groceries',
+        paymentMode: 'upi',
+        occurredAt: dayAt(-1, 19, 12),
+        rawClause: 'Zepto groceries 860',
+      },
+      {
+        id: 'sp-demo-4',
+        dropId: 'dr-demo-3',
+        title: 'Amazon Refund Credit',
+        amount: 1450,
+        currency: 'INR',
+        direction: 'income',
+        category: 'Shopping',
+        paymentMode: 'bank',
+        occurredAt: dayAt(-2, 14, 30),
+        rawClause: 'Amazon refund 1450',
+      },
+      {
+        id: 'sp-demo-5',
+        dropId: 'dr-demo-3',
+        title: 'BESCOM Electricity Bill',
+        amount: 1620,
+        currency: 'INR',
+        direction: 'expense',
+        category: 'Bills & Utilities',
+        paymentMode: 'upi',
+        occurredAt: dayAt(-3, 11, 5),
+        rawClause: 'Electricity bill 1620',
+      },
+      {
+        id: 'sp-demo-6',
+        dropId: 'dr-demo-3',
+        title: 'Apollo Pharmacy Meds',
+        amount: 490,
+        currency: 'INR',
+        direction: 'expense',
+        category: 'Health & Meds',
+        paymentMode: 'card',
+        occurredAt: dayAt(-4, 18, 20),
+        rawClause: 'Apollo pharmacy 490',
+      },
+    ];
+
+    const demoIous: IouEntry[] = [
+      {
+        id: 'iou-demo-1',
+        dropId: 'dr-demo-1',
+        person: 'Aman',
+        personKey: 'aman',
+        direction: 'owed_to_me',
+        amount: 800,
+        currency: 'INR',
+        note: 'Dinner',
+        settled: false,
+        createdAt: dayAt(0, 9, 15),
+        rawClause: 'Aman owes me 800 dinner',
+      },
+      {
+        id: 'iou-demo-2',
+        dropId: 'dr-demo-2',
+        person: 'Aman',
+        personKey: 'aman',
+        direction: 'owed_to_me',
+        amount: 250,
+        currency: 'INR',
+        note: 'Cab',
+        settled: false,
+        createdAt: dayAt(-2, 22, 15),
+        rawClause: 'Aman owes 250 cab',
+      },
+      {
+        id: 'iou-demo-3',
+        dropId: 'dr-demo-3',
+        person: 'Priya',
+        personKey: 'priya',
+        direction: 'i_owe',
+        amount: 450,
+        currency: 'INR',
+        note: 'Movie tickets',
+        settled: false,
+        createdAt: dayAt(-3, 20, 0),
+        rawClause: 'Owe Priya 450 movie tickets',
+      },
+      {
+        id: 'iou-demo-4',
+        dropId: 'dr-demo-2',
+        person: 'Kabir',
+        personKey: 'kabir',
+        direction: 'owed_to_me',
+        amount: 620,
+        currency: 'INR',
+        note: 'Coffee beans',
+        settled: false,
+        createdAt: dayAt(-5, 16, 30),
+        rawClause: 'Kabir owes 620 coffee beans',
+      },
+    ];
+
+    const demoReminders: ReminderEntry[] = [
+      {
+        id: 'rem-demo-1',
+        dropId: 'dr-demo-2',
+        title: 'Airtel Postpaid Auto-Debit Check',
+        kind: 'bill_due',
+        dueAt: dayAt(-1, 10, 0),
+        duePrecision: 'date_only',
+        alertOffsetsHours: [48, 0],
+        completed: false,
+        createdAt: dayAt(-3, 10, 0),
+        notificationIds: [],
+        rawClause: 'Airtel postpaid bill check',
+      },
+      {
+        id: 'rem-demo-2',
+        dropId: 'dr-demo-2',
+        title: 'Submit House Rent Receipt',
+        kind: 'task',
+        dueAt: dayAt(0, 23, 30),
+        duePrecision: 'exact_time',
+        alertOffsetsHours: [0],
+        completed: false,
+        createdAt: dayAt(-1, 9, 0),
+        notificationIds: [],
+        rawClause: 'Submit house rent receipt',
+      },
+      {
+        id: 'rem-demo-3',
+        dropId: 'dr-demo-1',
+        title: 'Cancel Netflix 7-Day Trial',
+        kind: 'trial_exit',
+        dueAt: dayAt(3, 18, 0),
+        duePrecision: 'duration_end',
+        alertOffsetsHours: [48, 12, 0],
+        completed: false,
+        createdAt: dayAt(0, 9, 15),
+        notificationIds: [],
+        rawClause: 'Netflix 7 day trial ends',
+      },
+      {
+        id: 'rem-demo-4',
+        dropId: 'dr-demo-2',
+        title: 'Cancel Canva Pro Trial',
+        kind: 'trial_exit',
+        dueAt: dayAt(6, 18, 0),
+        duePrecision: 'duration_end',
+        alertOffsetsHours: [48, 12, 0],
+        completed: false,
+        createdAt: dayAt(-1, 14, 0),
+        notificationIds: [],
+        rawClause: 'Canva Pro trial',
+      },
+      {
+        id: 'rem-demo-5',
+        dropId: 'dr-demo-3',
+        title: 'MacBook Air Battery Warranty',
+        kind: 'warranty_expiry',
+        dueAt: dayAt(13, 10, 0),
+        duePrecision: 'date_only',
+        alertOffsetsHours: [168, 48, 0],
+        completed: false,
+        createdAt: dayAt(-3, 12, 0),
+        notificationIds: [],
+        rawClause: 'MacBook warranty',
+      },
+      {
+        id: 'rem-demo-6',
+        dropId: 'dr-demo-3',
+        title: 'Cancel Hotstar Ad-Free Trial',
+        kind: 'trial_exit',
+        dueAt: dayAt(-5, 18, 0),
+        duePrecision: 'duration_end',
+        alertOffsetsHours: [48, 12, 0],
+        completed: true,
+        completedAt: dayAt(-5, 17, 0),
+        createdAt: dayAt(-12, 9, 0),
+        notificationIds: [],
+        rawClause: 'Hotstar trial',
+      },
+    ];
+
+    const demoNotes: VaultNote[] = [
+      {
+        id: 'note-demo-1',
+        dropId: 'dr-demo-1',
+        content: 'Tower B main gate keypad code: 4491#',
+        tags: ['code', 'home'],
+        pinned: true,
+        createdAt: dayAt(0, 9, 15),
+        rawClause: 'gate code 4491',
+      },
+      {
+        id: 'note-demo-2',
+        dropId: 'dr-demo-2',
+        content: 'Flat Wi-Fi 5G passphrase: KaveriMist_2026',
+        tags: ['home', 'code'],
+        pinned: false,
+        createdAt: dayAt(-2, 11, 20),
+        rawClause: 'wifi passphrase',
+      },
+      {
+        id: 'note-demo-3',
+        dropId: 'dr-demo-3',
+        content: 'Idea: UPI receipt splitter that reads Zomato GST line items offline',
+        tags: ['idea'],
+        pinned: false,
+        createdAt: dayAt(-3, 16, 10),
+        rawClause: 'idea upi receipt splitter',
+      },
+    ];
+
+    const demoDrops: CaptureDrop[] = [
+      {
+        id: 'dr-demo-1',
+        rawText:
+          'Paid 240 petrol via UPI, Aman owes me 800 dinner, Netflix 7 day trial ends in 3 days, gate code 4491',
+        source: 'voice',
+        createdAt: dayAt(0, 9, 15),
+        spendIds: ['sp-demo-1', 'sp-demo-2'],
+        iouIds: ['iou-demo-1'],
+        reminderIds: ['rem-demo-3'],
+        noteIds: ['note-demo-1'],
+      },
+      {
+        id: 'dr-demo-2',
+        rawText: 'Zepto fresh groceries 860 via UPI, Canva Pro trial ends in 6 days',
+        source: 'text',
+        createdAt: dayAt(-1, 19, 12),
+        spendIds: ['sp-demo-3'],
+        iouIds: ['iou-demo-2', 'iou-demo-4'],
+        reminderIds: ['rem-demo-4', 'rem-demo-1', 'rem-demo-2'],
+        noteIds: ['note-demo-2'],
+      },
+      {
+        id: 'dr-demo-3',
+        rawText: 'Owe Priya 450 movie tickets, idea UPI receipt splitter offline #idea',
+        source: 'ai',
+        createdAt: dayAt(-3, 16, 10),
+        spendIds: ['sp-demo-4', 'sp-demo-5', 'sp-demo-6'],
+        iouIds: ['iou-demo-3'],
+        reminderIds: ['rem-demo-5', 'rem-demo-6'],
+        noteIds: ['note-demo-3'],
+      },
+    ];
+
+    const demoGroups: TripGroup[] = [
+      {
+        id: 'grp-demo-coorg',
+        name: 'Coorg Coffee Estate Weekend',
+        dateRange: '4 Friends · Active Trip',
+        members: ['You', 'Aman', 'Priya', 'Kabir'],
+        settledPathKeys: [],
+        updatedAt: now.toISOString(),
+        expenses: [
+          {
+            id: 'ge-demo-1',
+            title: 'Homestay Villa (2 Nights)',
+            paidBy: 'You',
+            amount: 9600,
+            participants: ['You', 'Aman', 'Priya', 'Kabir'],
+            dateLabel: 'Day 1',
+            category: 'Travel',
+          },
+          {
+            id: 'ge-demo-2',
+            title: 'Innova Fuel & Fastag',
+            paidBy: 'Aman',
+            amount: 3200,
+            participants: ['You', 'Aman', 'Priya', 'Kabir'],
+            dateLabel: 'Day 1',
+            category: 'Transport & Fuel',
+          },
+          {
+            id: 'ge-demo-3',
+            title: 'Kodava Dinner & Filter Coffee',
+            paidBy: 'Priya',
+            amount: 2800,
+            participants: ['You', 'Aman', 'Priya', 'Kabir'],
+            dateLabel: 'Day 2',
+            category: 'Food & Dining',
+          },
+          {
+            id: 'ge-demo-4',
+            title: 'Estate Jeep Safari',
+            paidBy: 'You',
+            amount: 2000,
+            participants: ['You', 'Aman', 'Priya', 'Kabir'],
+            dateLabel: 'Day 3',
+            category: 'Entertainment',
+          },
+        ],
+      },
+    ];
+
+    const todayDom = now.getDate();
+    const wrapDom = (d: number) => ((d - 1 + 28) % 28) + 1;
+    const demoRecurring: RecurringEvent[] = [
+      {
+        id: 'rec-demo-1',
+        dayOfMonth: wrapDom(todayDom),
+        title: 'Spotify Duo',
+        amount: 149,
+        type: 'Subscription',
+        autopayMode: 'upi',
+        createdAt: now.toISOString(),
+      },
+      {
+        id: 'rec-demo-2',
+        dayOfMonth: wrapDom(todayDom + 3),
+        title: 'Netflix 7d Trial Exit',
+        amount: 649,
+        type: 'Trial Exit',
+        autopayMode: 'card',
+        createdAt: now.toISOString(),
+      },
+      {
+        id: 'rec-demo-3',
+        dayOfMonth: wrapDom(todayDom + 6),
+        title: 'Canva Pro Trial Exit',
+        amount: 499,
+        type: 'Trial Exit',
+        autopayMode: 'card',
+        createdAt: now.toISOString(),
+      },
+      {
+        id: 'rec-demo-4',
+        dayOfMonth: 10,
+        title: 'Flat Maintenance',
+        amount: 2800,
+        type: 'EMI / Bill',
+        autopayMode: 'bank',
+        createdAt: now.toISOString(),
+      },
+      {
+        id: 'rec-demo-5',
+        dayOfMonth: 26,
+        title: 'Bike Loan EMI',
+        amount: 4250,
+        type: 'EMI / Bill',
+        autopayMode: 'bank',
+        createdAt: now.toISOString(),
+      },
+    ];
+
+    const mergeById = <T extends { id: string }>(existing: T[], incoming: T[]): T[] => {
+      const seen = new Set(existing.map((x) => x.id));
+      return [...incoming.filter((x) => !seen.has(x.id)), ...existing];
+    };
+
+    this.snapshot = {
+      ...this.snapshot,
+      spends: mergeById(this.snapshot.spends, demoSpends),
+      ious: mergeById(this.snapshot.ious, demoIous),
+      reminders: mergeById(this.snapshot.reminders, demoReminders),
+      notes: mergeById(this.snapshot.notes, demoNotes),
+      drops: mergeById(this.snapshot.drops, demoDrops).slice(0, 150),
+      tripGroups: mergeById(this.snapshot.tripGroups ?? [], demoGroups),
+      recurringEvents: mergeById(
+        this.snapshot.recurringEvents ?? [],
+        demoRecurring
+      ),
+    };
+
+    await this.emitAndPersist();
+    return demoReminders.filter((r) => !r.completed);
+  }
+
+  async deleteItem(
+    kind: 'spend' | 'iou' | 'reminder' | 'note',
+    id: string
+  ): Promise<number[]> {
+    let cancelledNotificationIds: number[] = [];
+    if (kind === 'spend') {
+      this.snapshot = {
+        ...this.snapshot,
+        spends: this.snapshot.spends.filter((s) => s.id !== id),
+      };
+    } else if (kind === 'iou') {
+      this.snapshot = {
+        ...this.snapshot,
+        ious: this.snapshot.ious.filter((i) => i.id !== id),
+      };
+    } else if (kind === 'reminder') {
+      const target = this.snapshot.reminders.find((r) => r.id === id);
+      cancelledNotificationIds = target ? [...target.notificationIds] : [];
+      this.snapshot = {
+        ...this.snapshot,
+        reminders: this.snapshot.reminders.filter((r) => r.id !== id),
+      };
+    } else if (kind === 'note') {
+      this.snapshot = {
+        ...this.snapshot,
+        notes: this.snapshot.notes.filter((n) => n.id !== id),
+      };
+    }
+    const nextDeleted = Array.from(
+      new Set([id, ...(this.snapshot.deletedItemIds ?? [])])
+    ).slice(0, 500);
+    this.snapshot = {
+      ...this.snapshot,
+      deletedItemIds: nextDeleted,
+    };
+    await this.emitAndPersist();
+    return cancelledNotificationIds;
+  }
+
+  async updateSettings(patch: Partial<NisVoiceSettings>): Promise<void> {
+    this.snapshot = {
+      ...this.snapshot,
+      settings: {
+        ...this.snapshot.settings,
+        ...patch,
+      },
+    };
+    await this.emitAndPersist();
+  }
+
+  searchVault(query: string): SearchHits {
+    const q = query.trim().toLowerCase();
+    if (!q) {
+      return {
+        spends: this.snapshot.spends,
+        ious: this.snapshot.ious,
+        reminders: this.snapshot.reminders,
+        notes: [...this.snapshot.notes].sort(
+          (a, b) => Number(b.pinned) - Number(a.pinned)
+        ),
+      };
+    }
+
+    const cleanTagQuery = q.startsWith('#') ? q.slice(1) : q;
+
+    return {
+      spends: this.snapshot.spends.filter(
+        (s) =>
+          s.title.toLowerCase().includes(q) ||
+          s.category.toLowerCase().includes(q) ||
+          s.paymentMode.toLowerCase().includes(q) ||
+          String(s.amount).includes(q)
+      ),
+      ious: this.snapshot.ious.filter(
+        (i) =>
+          i.person.toLowerCase().includes(q) ||
+          i.note.toLowerCase().includes(q) ||
+          String(i.amount).includes(q)
+      ),
+      reminders: this.snapshot.reminders.filter(
+        (r) =>
+          r.title.toLowerCase().includes(q) ||
+          r.kind.toLowerCase().includes(q) ||
+          r.rawClause.toLowerCase().includes(q)
+      ),
+      notes: this.snapshot.notes
+        .filter(
+          (n) =>
+            n.content.toLowerCase().includes(q) ||
+            n.tags.some((t) => t.toLowerCase().includes(cleanTagQuery))
+        )
+        .sort((a, b) => Number(b.pinned) - Number(a.pinned)),
+    };
+  }
+
+  exportBackupJson(now: Date = new Date()): string {
+    // Strip sensitive local lock/API credentials from portable exports
+    const cleanSnapshot = cloneSnapshot(this.snapshot);
+    cleanSnapshot.settings = {
+      ...cleanSnapshot.settings,
+      pinSalt: '',
+      pinHash: '',
+      geminiApiKey: '',
+      cloudSyncPassphrase: '',
+    };
+    const envelope: BackupEnvelope = {
+      app: 'NisVoice',
+      schemaVersion: 1,
+      exportedAt: now.toISOString(),
+      snapshot: cleanSnapshot,
+    };
+    return JSON.stringify(envelope, null, 2);
+  }
+
+  async exportEncryptedBackupJson(
+    passphrase: string,
+    now: Date = new Date()
+  ): Promise<string> {
+    const plain = this.exportBackupJson(now);
+    const encrypted = await encryptWithPassphrase(plain, passphrase);
+    return JSON.stringify(encrypted, null, 2);
+  }
+
+  async importBackupJson(
+    rawJson: string,
+    mode: 'replace' | 'merge' = 'replace',
+    passphrase?: string
+  ): Promise<{ ok: true; importedCount: number } | { ok: false; error: string }> {
+    let parsed: unknown;
+    try {
+      parsed = sanitizeParsedJsonTree(JSON.parse(rawJson));
+    } catch {
+      return { ok: false, error: 'Invalid JSON file' };
+    }
+
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      (parsed as { format?: string }).format === 'nisvoice-e2e-v1'
+    ) {
+      if (!passphrase) {
+        return {
+          ok: false,
+          error: 'Encrypted backup detected — enter your passphrase to decrypt.',
+        };
+      }
+      try {
+        const decryptedText = await decryptWithPassphrase(
+          parsed as EncryptedEnvelope,
+          passphrase
+        );
+        parsed = sanitizeParsedJsonTree(JSON.parse(decryptedText));
+      } catch {
+        return {
+          ok: false,
+          error: 'Incorrect passphrase or corrupted encrypted backup.',
+        };
+      }
+    }
+
+    const candidate =
+      parsed && typeof parsed === 'object' && 'snapshot' in parsed
+        ? (parsed as { snapshot: unknown }).snapshot
+        : parsed;
+
+    const strictCheck = SnapshotStrictSchema.safeParse(candidate);
+    if (!strictCheck.success) {
+      return {
+        ok: false,
+        error: 'Backup failed strict NisVoice schema verification.',
+      };
+    }
+
+    const sanitizedPayload = {
+      ...strictCheck.data,
+      settings:
+        candidate && typeof candidate === 'object' && 'settings' in candidate
+          ? (candidate as { settings?: unknown }).settings
+          : undefined,
+    };
+    const valid = validateSnapshotShape(sanitizedPayload);
+    if (!valid) {
+      return {
+        ok: false,
+        error: 'Backup does not match NisVoice snapshot structure',
+      };
+    }
+
+    if (mode === 'replace') {
+      this.snapshot = {
+        ...valid,
+        settings: this.snapshot.settings,
+      };
+    } else {
+      const mergeById = <T extends { id: string }>(
+        existing: T[],
+        incoming: T[]
+      ): T[] => {
+        const seen = new Set(existing.map((x) => x.id));
+        const additions = incoming.filter((x) => !seen.has(x.id));
+        return [...additions, ...existing];
+      };
+
+      this.snapshot = {
+        ...this.snapshot,
+        spends: mergeById(this.snapshot.spends, valid.spends),
+        ious: mergeById(this.snapshot.ious, valid.ious),
+        reminders: mergeById(this.snapshot.reminders, valid.reminders),
+        notes: mergeById(this.snapshot.notes, valid.notes),
+        drops: mergeById(this.snapshot.drops, valid.drops).slice(0, 150),
+        tripGroups: mergeById(
+          this.snapshot.tripGroups ?? [],
+          valid.tripGroups ?? []
+        ),
+        recurringEvents: mergeById(
+          this.snapshot.recurringEvents ?? [],
+          valid.recurringEvents ?? []
+        ),
+      };
+    }
+
+    await this.emitAndPersist();
+    const importedCount =
+      valid.spends.length +
+      valid.ious.length +
+      valid.reminders.length +
+      valid.notes.length +
+      (valid.tripGroups?.length ?? 0) +
+      (valid.recurringEvents?.length ?? 0);
+    return { ok: true, importedCount };
+  }
+
+  async mergeCloudItems(incoming: {
+    spends: SpendEntry[];
+    ious: IouEntry[];
+    reminders: ReminderEntry[];
+    notes: VaultNote[];
+    drops: CaptureDrop[];
+    tripGroups?: TripGroup[];
+    recurringEvents?: RecurringEvent[];
+    deletedIds?: string[];
+  }): Promise<number> {
+    const deletedSet = new Set(incoming.deletedIds ?? []);
+
+    const mergeList = <T extends { id: string }>(
+      local: T[],
+      remote: T[]
+    ): T[] => {
+      const byId = new Map<string, T>();
+      for (const item of local) {
+        if (!deletedSet.has(item.id)) byId.set(item.id, item);
+      }
+      for (const item of remote) {
+        if (!deletedSet.has(item.id)) byId.set(item.id, item);
+      }
+      return Array.from(byId.values());
+    };
+
+    const nextSpends = mergeList(this.snapshot.spends, incoming.spends);
+    const nextIous = mergeList(this.snapshot.ious, incoming.ious);
+    const nextReminders = mergeList(
+      this.snapshot.reminders,
+      incoming.reminders
+    );
+    const nextNotes = mergeList(this.snapshot.notes, incoming.notes);
+    const nextDrops = mergeList(this.snapshot.drops, incoming.drops).slice(
+      0,
+      150
+    );
+    const nextGroups = mergeList(
+      this.snapshot.tripGroups ?? [],
+      incoming.tripGroups ?? []
+    );
+    const nextRecurring = mergeList(
+      this.snapshot.recurringEvents ?? [],
+      incoming.recurringEvents ?? []
+    );
+
+    this.snapshot = {
+      ...this.snapshot,
+      spends: nextSpends,
+      ious: nextIous,
+      reminders: nextReminders,
+      notes: nextNotes,
+      drops: nextDrops,
+      tripGroups: nextGroups,
+      recurringEvents: nextRecurring,
+    };
+
+    await this.emitAndPersist();
+    return (
+      incoming.spends.length +
+      incoming.ious.length +
+      incoming.reminders.length +
+      incoming.notes.length +
+      (incoming.tripGroups?.length ?? 0) +
+      (incoming.recurringEvents?.length ?? 0)
+    );
+  }
+
+  async clearAllData(): Promise<number[]> {
+    const cancelledNotificationIds = this.snapshot.reminders.flatMap(
+      (r) => r.notificationIds
+    );
+    this.snapshot = createEmptySnapshot();
+    await this.driver.clear();
+    await this.emitAndPersist();
+    return cancelledNotificationIds;
+  }
+}

@@ -1,0 +1,288 @@
+"use client";
+
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  Delete,
+  Fingerprint,
+  Lock,
+  ScanFace,
+  ShieldCheck,
+} from "lucide-react";
+import { useNisVoice } from "@/components/nisvoice/NisVoiceProvider";
+
+const MAX_ATTEMPTS_PER_TIER = 3;
+
+export function LockOverlay() {
+  const {
+    snapshot,
+    isManualLock,
+    biometricAvailable,
+    biometryCapability,
+    failedLockAttempts,
+    lockCooldownUntil,
+    unlockWithPin,
+    unlockWithBiometrics,
+  } = useNisVoice();
+
+  const [pin, setPin] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const didAutoPromptRef = useRef(false);
+
+  const remainingSec = lockCooldownUntil
+    ? Math.max(0, Math.ceil((lockCooldownUntil - nowTick) / 1000))
+    : 0;
+  const lockedOut = remainingSec > 0;
+
+  useEffect(() => {
+    if (!lockCooldownUntil || lockCooldownUntil <= Date.now()) return;
+    const timer = window.setInterval(() => {
+      const t = Date.now();
+      setNowTick(t);
+      if (t >= lockCooldownUntil) {
+        window.clearInterval(timer);
+      }
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [lockCooldownUntil]);
+
+  const handleDigit = useCallback(
+    (digit: string) => {
+      if (checking || lockedOut) return;
+      setError(null);
+      setPin((prev) => (prev.length >= 8 ? prev : prev + digit));
+    },
+    [checking, lockedOut]
+  );
+
+  const handleBackspace = useCallback(() => {
+    if (checking || lockedOut) return;
+    setError(null);
+    setPin((prev) => prev.slice(0, -1));
+  }, [checking, lockedOut]);
+
+  const handleSubmit = useCallback(async () => {
+    if (checking || lockedOut) return;
+    if (pin.length < 4) {
+      setError("Enter at least 4 digits.");
+      return;
+    }
+    setChecking(true);
+    setError(null);
+    try {
+      const ok = await unlockWithPin(pin);
+      if (!ok) {
+        setPin("");
+        setNowTick(Date.now());
+        const mod = (failedLockAttempts + 1) % MAX_ATTEMPTS_PER_TIER;
+        const left = mod === 0 ? 0 : MAX_ATTEMPTS_PER_TIER - mod;
+        if (left > 0) {
+          setError(`Incorrect PIN · ${left} attempt${left === 1 ? "" : "s"} before cooldown`);
+        }
+      }
+    } catch {
+      setPin("");
+      setError("Could not decrypt vault — verify your PIN.");
+    } finally {
+      setChecking(false);
+    }
+  }, [checking, failedLockAttempts, lockedOut, pin, unlockWithPin]);
+
+  const handleBiometric = useCallback(async () => {
+    if (checking || lockedOut) return;
+    if (!biometricAvailable || !snapshot.settings.biometricLockEnabled) {
+      setError("Biometric unlock is not enabled on this device.");
+      return;
+    }
+    setChecking(true);
+    setError(null);
+    try {
+      const ok = await unlockWithBiometrics();
+      if (!ok) {
+        setError(`${biometryCapability.label} check did not succeed. Use your Vault PIN.`);
+      }
+    } finally {
+      setChecking(false);
+    }
+  }, [
+    biometricAvailable,
+    biometryCapability.label,
+    checking,
+    lockedOut,
+    snapshot.settings.biometricLockEnabled,
+    unlockWithBiometrics,
+  ]);
+
+  useEffect(() => {
+    const bioEnabled =
+      biometricAvailable && snapshot.settings.biometricLockEnabled && !lockedOut;
+    if (!bioEnabled || isManualLock || didAutoPromptRef.current) return;
+    didAutoPromptRef.current = true;
+    const t = window.setTimeout(() => {
+      void handleBiometric();
+    }, 240);
+    return () => window.clearTimeout(t);
+  }, [
+    biometricAvailable,
+    handleBiometric,
+    isManualLock,
+    lockedOut,
+    snapshot.settings.biometricLockEnabled,
+  ]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key >= "0" && e.key <= "9") {
+        handleDigit(e.key);
+      } else if (e.key === "Backspace") {
+        handleBackspace();
+      } else if (e.key === "Enter" && pin.length >= 4) {
+        void handleSubmit();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleBackspace, handleDigit, handleSubmit, pin.length]);
+
+  const bioReady =
+    biometricAvailable && snapshot.settings.biometricLockEnabled && !lockedOut;
+
+  return (
+    <div
+      data-testid="lock-overlay"
+      className="fixed inset-0 z-50 flex flex-col justify-between bg-[#F4F5F6] dark:bg-[#0D0E11] text-[#111315] dark:text-[#F3F4F6] safe-top safe-bottom px-6 py-6"
+    >
+      <div className="mx-auto flex w-full max-w-sm flex-1 flex-col justify-between">
+        <div className="pt-4 text-center">
+          <div className="mx-auto mb-3.5 inline-flex h-12 w-12 items-center justify-center rounded-2xl border border-[#1648F5]/20 dark:border-[#4D78FF]/30 bg-[#1648F5]/10 dark:bg-[#4D78FF]/15 text-[#1648F5] dark:text-[#4D78FF]">
+            <Lock className="h-5 w-5" />
+          </div>
+          <h1 className="font-display text-[22px] font-bold tracking-[-0.02em]">
+            NisVoice Locked
+          </h1>
+          <p className="mt-1 text-[13px] text-[#6C737E] dark:text-slate-400">
+            AES-256 encrypted storage sealed until unlocked
+          </p>
+
+          <div
+            aria-label={`Entered ${pin.length} of up to 8 digits`}
+            className="mt-6 flex items-center justify-center gap-2.5"
+          >
+            {Array.from({ length: 8 }).map((_, idx) => {
+              const filled = idx < pin.length;
+              const isExtended = idx >= 4;
+              return (
+                <span
+                  key={idx}
+                  className={`h-3.5 w-3.5 rounded-full transition-all ${
+                    filled
+                      ? "scale-105 bg-[#1648F5] dark:bg-[#4D78FF] border border-[#1648F5] dark:border-[#4D78FF]"
+                      : isExtended
+                      ? "border border-dashed border-[#D0D5DD] dark:border-white/20 bg-transparent"
+                      : "border border-[#9AA1AC] dark:border-white/35 bg-transparent"
+                  }`}
+                />
+              );
+            })}
+          </div>
+
+          <div className="mt-3 min-h-[42px] flex items-center justify-center">
+            {lockedOut ? (
+              <div
+                role="alert"
+                className="inline-flex items-center gap-2 rounded-xl border border-[#C81E1E]/35 bg-[#C81E1E]/10 px-3.5 py-2 text-[12px] font-semibold text-[#C81E1E] dark:text-red-400"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>Too many wrong attempts · Retry in {remainingSec}s</span>
+              </div>
+            ) : error ? (
+              <div
+                role="alert"
+                className="inline-flex items-center gap-2 rounded-xl border border-[#C81E1E]/35 bg-[#C81E1E]/10 px-3.5 py-2 text-[12px] font-medium text-[#C81E1E] dark:text-red-400"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>{error}</span>
+              </div>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#6C737E] dark:text-slate-400">
+                <ShieldCheck className="h-3.5 w-3.5 text-[#15803D] dark:text-emerald-400" />
+                PBKDF2-SHA256 Zero-Server Lock
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="mx-auto w-full max-w-[292px] py-2">
+          <div className="grid grid-cols-3 gap-3">
+            {["1", "2", "3", "4", "5", "6", "7", "8", "9"].map((digit) => (
+              <button
+                key={digit}
+                type="button"
+                disabled={lockedOut || checking}
+                onClick={() => handleDigit(digit)}
+                className="font-mono-num flex h-14 items-center justify-center rounded-2xl border border-[#E4E6EB] dark:border-white/10 bg-[#FFFFFF] dark:bg-[#16181D] text-[22px] font-semibold text-[#111315] dark:text-[#F3F4F6] shadow-xs active:scale-95 active:bg-[#EBEEF3] dark:active:bg-white/10 disabled:opacity-45 transition"
+              >
+                {digit}
+              </button>
+            ))}
+
+            <button
+              type="button"
+              onClick={() => void handleBiometric()}
+              disabled={!bioReady || checking}
+              aria-label={`Unlock with ${biometryCapability.label}`}
+              className={`flex h-14 flex-col items-center justify-center rounded-2xl border border-[#E4E6EB] dark:border-white/10 bg-[#FFFFFF] dark:bg-[#16181D] text-[10px] font-semibold tracking-tight active:scale-95 transition ${
+                bioReady
+                  ? "text-[#1648F5] dark:text-[#4D78FF]"
+                  : "text-[#6C737E] dark:text-slate-400 opacity-75"
+              }`}
+            >
+              {biometryCapability.faceSupported ? (
+                <ScanFace className="h-5 w-5" />
+              ) : (
+                <Fingerprint className="h-5 w-5" />
+              )}
+              <span className="mt-0.5 truncate max-w-[78px]">
+                {bioReady ? biometryCapability.label : "Bio Off"}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={lockedOut || checking}
+              onClick={() => handleDigit("0")}
+              className="font-mono-num flex h-14 items-center justify-center rounded-2xl border border-[#E4E6EB] dark:border-white/10 bg-[#FFFFFF] dark:bg-[#16181D] text-[22px] font-semibold text-[#111315] dark:text-[#F3F4F6] shadow-xs active:scale-95 active:bg-[#EBEEF3] dark:active:bg-white/10 disabled:opacity-45 transition"
+            >
+              0
+            </button>
+
+            <button
+              type="button"
+              disabled={lockedOut || checking || pin.length === 0}
+              onClick={handleBackspace}
+              aria-label="Delete digit"
+              className="flex h-14 items-center justify-center rounded-2xl border border-[#E4E6EB] dark:border-white/10 bg-[#FFFFFF] dark:bg-[#16181D] text-[#111315] dark:text-[#F3F4F6] active:scale-95 disabled:opacity-40 transition"
+            >
+              <Delete className="h-5 w-5" />
+            </button>
+          </div>
+        </div>
+
+        <div className="pb-2">
+          <button
+            type="button"
+            data-testid="unlock-submit-btn"
+            disabled={pin.length < 4 || lockedOut || checking}
+            onClick={() => void handleSubmit()}
+            className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[#111315] dark:bg-[#4D78FF] py-3.5 text-[14px] font-semibold text-white shadow-sm active:scale-[0.98] disabled:opacity-40 transition"
+          >
+            <Lock className="h-4 w-4" />
+            {checking ? "Decrypting Vault…" : "Unlock"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

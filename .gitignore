@@ -37,11 +37,22 @@ yarn-error.log*
 !.env.example
 !.env.template
 
-# Certificates / private keys
+# Certificates / private keys / Android signing
 *.pem
 *.key
 *.p12
 *.pfx
+*.jks
+*.keystore
+key.properties
+
+# Capacitor native build caches (keep native config/source, ignore build output)
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+ios/App/Pods/
+ios/App/build/
 
 # Supabase local / generated state
 supabase/.temp/

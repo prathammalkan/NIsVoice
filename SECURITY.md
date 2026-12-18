@@ -9,6 +9,6 @@ Alternatively, contact **Pratham Malkan** privately via the email listed on the 
 ## Scope & Safe Testing Rules
 
 - Only test against your own local development instance (`localhost`) using synthetic test data.
-- Never run automated scanners, brute-force attacks, or destructive queries against live deployments (`https://nisflow-finance.vercel.app`) or shared Supabase/PostgreSQL databases.
+- Never run automated scanners, brute-force attacks, or destructive queries against live deployments (`https://nisvoice.vercel.app`) or shared Supabase/PostgreSQL databases.
 - Redact all tokens, session cookies, and database connection strings before submitting reports.
-- Reports are reviewed for Nisflow-Finance with best-effort acknowledgment and remediation priority based on severity.
+- Reports are reviewed for NisVoice (`com.nisvoice.app`) with best-effort acknowledgment and remediation priority based on severity.

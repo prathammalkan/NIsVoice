@@ -1,0 +1,382 @@
+"use client";
+
+import React, { useMemo, useState } from "react";
+import { ArrowRight, Check, Plus, Users, X } from "lucide-react";
+import { useNisVoice } from "@/components/nisvoice/NisVoiceProvider";
+import { formatMoney, simplifyGroupDebts } from "@/lib/nisvoice/ledger-math";
+import {
+  CURRENCY_META,
+  SPEND_CATEGORIES,
+  type SpendCategory,
+} from "@/lib/nisvoice/types";
+
+export function GroupSplitsView() {
+  const {
+    snapshot,
+    createTripGroup,
+    addGroupExpense,
+    toggleGroupSettlementPath,
+  } = useNisVoice();
+  const activeCurrency = snapshot.settings.currency ?? "INR";
+  const curSymbol = CURRENCY_META[activeCurrency]?.symbol ?? "₹";
+
+  const groups = useMemo(() => snapshot.tripGroups ?? [], [snapshot.tripGroups]);
+  const [selectedGroupId, setSelectedGroupId] = useState<string>("");
+  const [showNewGroupForm, setShowNewGroupForm] = useState(false);
+  const [showAddExpenseForm, setShowAddExpenseForm] = useState(false);
+
+  const [newGroupName, setNewGroupName] = useState("");
+  const [newGroupDates, setNewGroupDates] = useState("");
+  const [newGroupMembers, setNewGroupMembers] = useState("You, Aman, Riya");
+
+  const [expTitle, setExpTitle] = useState("");
+  const [expAmount, setExpAmount] = useState("");
+  const [expPaidBy, setExpPaidBy] = useState("You");
+  const [expCategory, setExpCategory] = useState<SpendCategory>("Travel");
+
+  const activeGroup = useMemo(
+    () => groups.find((g) => g.id === selectedGroupId) ?? groups[0] ?? null,
+    [groups, selectedGroupId]
+  );
+
+  const effectivePaidBy =
+    activeGroup && activeGroup.members.includes(expPaidBy)
+      ? expPaidBy
+      : activeGroup?.members[0] ?? "You";
+
+  const debtSummary = useMemo(() => {
+    if (!activeGroup) return null;
+    return simplifyGroupDebts(activeGroup.members, activeGroup.expenses);
+  }, [activeGroup]);
+
+  const handleCreateGroup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanName = newGroupName.trim();
+    const memberList = newGroupMembers
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!cleanName || memberList.length === 0) return;
+
+    const created = await createTripGroup(
+      cleanName,
+      newGroupDates.trim() || "Weekend",
+      memberList
+    );
+    setSelectedGroupId(created.id);
+    setNewGroupName("");
+    setNewGroupDates("");
+    setShowNewGroupForm(false);
+  };
+
+  const handleAddExpense = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeGroup) return;
+    const cleanTitle = expTitle.trim();
+    const parsedAmt = Number(expAmount);
+    if (!cleanTitle || !Number.isFinite(parsedAmt) || parsedAmt <= 0) return;
+
+    const label = new Date().toLocaleDateString("en-IN", {
+      day: "numeric",
+      month: "short",
+    });
+
+    await addGroupExpense(activeGroup.id, {
+      title: cleanTitle,
+      paidBy: effectivePaidBy,
+      amount: Math.round(parsedAmt * 100) / 100,
+      participants: activeGroup.members,
+      dateLabel: label,
+      category: expCategory,
+    });
+
+    setExpTitle("");
+    setExpAmount("");
+    setShowAddExpenseForm(false);
+  };
+
+  return (
+    <div className="space-y-3" data-testid="group-splits-view">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+          {groups.map((g) => (
+            <button
+              key={g.id}
+              type="button"
+              onClick={() => setSelectedGroupId(g.id)}
+              className={`shrink-0 rounded-full px-3 py-1.5 text-[12px] font-semibold transition ${
+                activeGroup?.id === g.id
+                  ? "bg-[#111315] dark:bg-[#4D78FF] text-white"
+                  : "border border-[#E4E6EB] dark:border-white/10 bg-[#FFFFFF] dark:bg-[#16181D] text-[#6C737E] dark:text-slate-300"
+              }`}
+            >
+              {g.name}
+            </button>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setShowNewGroupForm((v) => !v)}
+          className="shrink-0 inline-flex items-center gap-1 rounded-full border border-[#E4E6EB] dark:border-white/10 bg-[#FFFFFF] dark:bg-[#16181D] px-3 py-1.5 text-[11px] font-semibold text-[#1648F5] dark:text-[#4D78FF]"
+        >
+          {showNewGroupForm ? <X className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
+          <span>{showNewGroupForm ? "Close" : "New Group"}</span>
+        </button>
+      </div>
+
+      {showNewGroupForm && (
+        <form
+          onSubmit={(e) => void handleCreateGroup(e)}
+          className="rounded-2xl border border-[#E4E6EB] dark:border-white/10 bg-[#FFFFFF] dark:bg-[#16181D] p-3.5 space-y-2.5 chassis-shadow"
+        >
+          <p className="text-[12px] font-bold text-[#111315] dark:text-[#F3F4F6]">
+            Create Trip or Flat Group
+          </p>
+          <div className="grid grid-cols-2 gap-2">
+            <input
+              type="text"
+              value={newGroupName}
+              onChange={(e) => setNewGroupName(e.target.value)}
+              placeholder="e.g., Goa Road Trip"
+              className="rounded-xl border border-[#E4E6EB] dark:border-white/10 bg-[#F4F5F6] dark:bg-[#0D0E11] px-3 py-2 text-[13px] outline-none"
+              required
+            />
+            <input
+              type="text"
+              value={newGroupDates}
+              onChange={(e) => setNewGroupDates(e.target.value)}
+              placeholder="e.g., Dec 12–15"
+              className="rounded-xl border border-[#E4E6EB] dark:border-white/10 bg-[#F4F5F6] dark:bg-[#0D0E11] px-3 py-2 text-[13px] outline-none"
+            />
+          </div>
+          <input
+            type="text"
+            value={newGroupMembers}
+            onChange={(e) => setNewGroupMembers(e.target.value)}
+            placeholder="Members (comma separated)"
+            className="w-full rounded-xl border border-[#E4E6EB] dark:border-white/10 bg-[#F4F5F6] dark:bg-[#0D0E11] px-3 py-2 text-[13px] outline-none"
+            required
+          />
+          <button
+            type="submit"
+            className="w-full rounded-xl bg-[#1648F5] dark:bg-[#4D78FF] py-2.5 text-[12px] font-semibold text-white"
+          >
+            Create Group Ledger
+          </button>
+        </form>
+      )}
+
+      {!activeGroup || !debtSummary ? (
+        <div className="rounded-2xl border border-[#E4E6EB] dark:border-white/10 bg-[#FFFFFF] dark:bg-[#16181D] p-6 text-center chassis-shadow">
+          <div className="mx-auto mb-2.5 flex h-10 w-10 items-center justify-center rounded-xl bg-[#1648F5]/10 dark:bg-[#4D78FF]/15 text-[#1648F5] dark:text-[#4D78FF]">
+            <Users className="h-5 w-5" />
+          </div>
+          <p className="font-display text-[15px] font-bold">No trip or group ledgers yet</p>
+          <p className="mt-1 text-[12px] text-[#6C737E] dark:text-slate-400">
+            Track shared trips, flat bills, and auto-simplified settle-up paths offline.
+          </p>
+          <button
+            type="button"
+            onClick={() => setShowNewGroupForm(true)}
+            className="mt-3.5 inline-flex items-center gap-1.5 rounded-xl bg-[#111315] dark:bg-[#4D78FF] px-4 py-2 text-[12px] font-semibold text-white"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            Create First Group
+          </button>
+        </div>
+      ) : (
+        <>
+          <div className="rounded-2xl border border-[#E4E6EB] dark:border-white/10 bg-[#FFFFFF] dark:bg-[#16181D] p-4 chassis-shadow">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="font-display text-[16px] font-bold tracking-[-0.01em] text-[#111315] dark:text-[#F3F4F6]">
+                  {activeGroup.name}
+                </h3>
+                <p className="text-[11px] text-[#6C737E] dark:text-slate-400">
+                  {activeGroup.dateRange} · {activeGroup.members.join(", ")}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddExpenseForm((v) => !v)}
+                className="shrink-0 whitespace-nowrap inline-flex items-center gap-1 rounded-full bg-[#1648F5] dark:bg-[#4D78FF] px-3 py-1.5 text-[11px] font-semibold text-white active:scale-95"
+              >
+                <Plus className="h-3.5 w-3.5 shrink-0" />
+                Add Expense
+              </button>
+            </div>
+
+            <div className="mt-3.5 grid grid-cols-2 gap-2.5">
+              <div className="rounded-xl bg-[#F4F5F6] dark:bg-[#0D0E11] p-3">
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-[#6C737E] dark:text-slate-400">
+                  Total Trip Spend
+                </p>
+                <p className="font-mono-num mt-0.5 text-[18px] font-bold text-[#111315] dark:text-[#F3F4F6]">
+                  {formatMoney(debtSummary.totalSpend, activeCurrency)}
+                </p>
+              </div>
+              <div className="rounded-xl bg-[#F4F5F6] dark:bg-[#0D0E11] p-3">
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-[#6C737E] dark:text-slate-400">
+                  Per Person Share
+                </p>
+                <p className="font-mono-num mt-0.5 text-[18px] font-bold text-[#1648F5] dark:text-[#4D78FF]">
+                  {formatMoney(debtSummary.perHeadAvg, activeCurrency)}
+                </p>
+              </div>
+            </div>
+
+            {showAddExpenseForm && (
+              <form
+                onSubmit={(e) => void handleAddExpense(e)}
+                className="mt-3.5 space-y-2.5 border-t border-[#E4E6EB] dark:border-white/10 pt-3"
+              >
+                <div className="grid grid-cols-3 gap-2">
+                  <input
+                    type="text"
+                    value={expTitle}
+                    onChange={(e) => setExpTitle(e.target.value)}
+                    placeholder="Expense title"
+                    className="col-span-2 rounded-xl border border-[#E4E6EB] dark:border-white/10 bg-[#F4F5F6] dark:bg-[#0D0E11] px-3 py-2 text-[13px] outline-none"
+                    required
+                  />
+                  <input
+                    type="number"
+                    min="1"
+                    value={expAmount}
+                    onChange={(e) => setExpAmount(e.target.value)}
+                    placeholder={`${curSymbol} Amt`}
+                    className="font-mono-num rounded-xl border border-[#E4E6EB] dark:border-white/10 bg-[#F4F5F6] dark:bg-[#0D0E11] px-2.5 py-2 text-[13px] outline-none"
+                    required
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <select
+                    value={effectivePaidBy}
+                    onChange={(e) => setExpPaidBy(e.target.value)}
+                    className="rounded-xl border border-[#E4E6EB] dark:border-white/10 bg-[#F4F5F6] dark:bg-[#0D0E11] px-2.5 py-2 text-[12px] outline-none"
+                  >
+                    {activeGroup.members.map((m) => (
+                      <option key={m} value={m}>
+                        Paid by {m}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={expCategory}
+                    onChange={(e) => setExpCategory(e.target.value as SpendCategory)}
+                    className="rounded-xl border border-[#E4E6EB] dark:border-white/10 bg-[#F4F5F6] dark:bg-[#0D0E11] px-2.5 py-2 text-[12px] outline-none"
+                  >
+                    {SPEND_CATEGORIES.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <button
+                  type="submit"
+                  className="w-full rounded-xl bg-[#111315] dark:bg-[#4D78FF] py-2 text-[12px] font-semibold text-white"
+                >
+                  Save Group Expense
+                </button>
+              </form>
+            )}
+          </div>
+
+          <div className="rounded-2xl border border-[#E4E6EB] dark:border-white/10 bg-[#FFFFFF] dark:bg-[#16181D] p-4 chassis-shadow">
+            <div className="flex items-center justify-between pb-2.5">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-[#6C737E] dark:text-slate-400">
+                Simplified Settle-Up (Min paths)
+              </p>
+              <span className="font-mono-num text-[11px] font-semibold text-[#1648F5] dark:text-[#4D78FF]">
+                {debtSummary.transfers.length} transfer{debtSummary.transfers.length === 1 ? "" : "s"}
+              </span>
+            </div>
+
+            {debtSummary.transfers.length === 0 ? (
+              <p className="py-2 text-[12px] text-[#6C737E] dark:text-slate-400">
+                Everyone in {activeGroup.name} is balanced.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {debtSummary.transfers.map((tr) => {
+                  const key = `${tr.from}->${tr.to}`;
+                  const isPaid = (activeGroup.settledPathKeys ?? []).includes(key);
+                  return (
+                    <div
+                      key={key}
+                      className="flex items-center justify-between gap-2 rounded-xl border border-[#E4E6EB] dark:border-white/[0.08] bg-[#F4F5F6] dark:bg-[#0D0E11] px-3 py-2.5"
+                    >
+                      <div className="flex items-center gap-1.5 text-[13px] font-semibold">
+                        <span className={isPaid ? "line-through text-[#6C737E]" : ""}>
+                          {tr.from}
+                        </span>
+                        <ArrowRight className="h-3.5 w-3.5 text-[#6C737E]" />
+                        <span className={isPaid ? "line-through text-[#6C737E]" : ""}>
+                          {tr.to}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono-num text-[13px] font-bold text-[#111315] dark:text-[#F3F4F6]">
+                          {formatMoney(tr.amount, activeCurrency)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void toggleGroupSettlementPath(activeGroup.id, key)
+                          }
+                          className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold ${
+                            isPaid
+                              ? "border border-[#15803D]/30 bg-[#15803D]/12 text-[#15803D] dark:border-emerald-400/30 dark:bg-emerald-500/20 dark:text-emerald-300"
+                              : "bg-[#111315] dark:bg-[#4D78FF] text-white"
+                          }`}
+                        >
+                          {isPaid && <Check className="h-3 w-3" />}
+                          {isPaid ? "Paid" : "Settle"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-2xl border border-[#E4E6EB] dark:border-white/10 bg-[#FFFFFF] dark:bg-[#16181D] p-4 chassis-shadow">
+            <p className="pb-2.5 text-[11px] font-semibold uppercase tracking-wider text-[#6C737E] dark:text-slate-400">
+              Group Ledger ({activeGroup.expenses.length})
+            </p>
+            {activeGroup.expenses.length === 0 ? (
+              <p className="text-[12px] text-[#6C737E] dark:text-slate-400">
+                No expenses logged in this group yet.
+              </p>
+            ) : (
+              <div className="divide-y divide-[#E4E6EB] dark:divide-white/[0.08]">
+                {activeGroup.expenses.map((ex) => (
+                  <div
+                    key={ex.id}
+                    className="flex items-center justify-between gap-2 py-2.5 first:pt-0 last:pb-0"
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-[13px] font-semibold text-[#111315] dark:text-[#F3F4F6]">
+                        {ex.title}
+                      </p>
+                      <p className="text-[11px] text-[#6C737E] dark:text-slate-400">
+                        Paid by {ex.paidBy} · {ex.participants.length} way · {ex.dateLabel}
+                      </p>
+                    </div>
+                    <span className="font-mono-num shrink-0 text-[13px] font-bold text-[#111315] dark:text-[#F3F4F6]">
+                      {formatMoney(ex.amount, activeCurrency)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

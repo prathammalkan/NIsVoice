@@ -1,6 +1,23 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-  <rect width="512" height="512" rx="128" fill="#09090b"/>
-  <rect x="16" y="16" width="480" height="480" rx="112" fill="none" stroke="#10b981" stroke-width="8" opacity="0.3"/>
-  <path d="M160 360V152h48l96 136V152h48v208h-48L208 224v136h-48z" fill="#10b981"/>
-  <circle cx="360" cy="160" r="24" fill="#3b82f6"/>
+  <defs>
+    <linearGradient id="nvBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020" />
+      <stop offset="100%" stop-color="#132242" />
+    </linearGradient>
+    <linearGradient id="nvWave" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8" />
+      <stop offset="55%" stop-color="#0a84ff" />
+      <stop offset="100%" stop-color="#6366f1" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#nvBg)" />
+  <rect x="16" y="16" width="480" height="480" rx="102" fill="none" stroke="rgba(255,255,255,0.12)" stroke-width="4" />
+  <g fill="url(#nvWave)">
+    <rect x="122" y="218" width="32" height="76" rx="16" opacity="0.72" />
+    <rect x="180" y="166" width="32" height="180" rx="16" opacity="0.88" />
+    <rect x="238" y="114" width="36" height="284" rx="18" />
+    <rect x="300" y="168" width="32" height="176" rx="16" opacity="0.88" />
+    <rect x="358" y="216" width="32" height="80" rx="16" opacity="0.72" />
+  </g>
+  <circle cx="384" cy="128" r="18" fill="#38bdf8" />
 </svg>

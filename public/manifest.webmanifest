@@ -1,24 +1,24 @@
 {
-  "name": "NisFlow Finance",
-  "short_name": "NisFlow",
-  "description": "Personal Finance Command Center",
-  "start_url": "/dashboard",
+  "name": "NisVoice",
+  "short_name": "NisVoice",
+  "description": "Say it once. Offline-first voice capture for daily spends, split IOUs, trial reminders & vault notes.",
+  "start_url": "/",
   "display": "standalone",
-  "background_color": "#09090b",
-  "theme_color": "#09090b",
-  "orientation": "portrait-primary",
+  "background_color": "#F4F5F6",
+  "theme_color": "#1648F5",
+  "orientation": "portrait",
   "icons": [
     {
-      "src": "/1l.png",
+      "src": "/icon-192.png",
       "sizes": "192x192",
       "type": "image/png",
-      "purpose": "any"
+      "purpose": "any maskable"
     },
     {
-      "src": "/1l.png",
+      "src": "/icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "maskable"
+      "purpose": "any maskable"
     }
   ]
 }

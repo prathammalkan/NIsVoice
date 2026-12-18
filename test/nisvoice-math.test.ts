@@ -1,0 +1,296 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  aggregatePeopleBalances,
+  bucketReminders,
+  buildSevenDayMetrics,
+  computeAlertSchedule,
+  formatInr,
+  formatMoney,
+  formatIsoDateLocal,
+  formatSettleMessage,
+  simplifyGroupDebts,
+  summarizeSpends,
+} from '../src/lib/nisvoice/ledger-math.ts';
+import type {
+  GroupExpenseEntry,
+  IouEntry,
+  ReminderEntry,
+  SpendEntry,
+} from '../src/lib/nisvoice/types.ts';
+
+const NOW = new Date('2026-12-16T10:00:00.000Z');
+
+test('NV-M01: summarizes daily, monthly expense, income, and category shares accurately', () => {
+  const spends: SpendEntry[] = [
+    {
+      id: 's1',
+      dropId: 'd1',
+      title: 'Petrol',
+      amount: 600,
+      currency: 'INR',
+      direction: 'expense',
+      category: 'Transport & Fuel',
+      paymentMode: 'upi',
+      occurredAt: '2026-12-16T09:00:00.000Z',
+      rawClause: 'Paid 600 petrol',
+    },
+    {
+      id: 's2',
+      dropId: 'd2',
+      title: 'Dinner',
+      amount: 400,
+      currency: 'INR',
+      direction: 'expense',
+      category: 'Food & Dining',
+      paymentMode: 'card',
+      occurredAt: '2026-12-10T20:00:00.000Z',
+      rawClause: 'Dinner 400',
+    },
+    {
+      id: 's3',
+      dropId: 'd3',
+      title: 'Freelance payout',
+      amount: 5000,
+      currency: 'INR',
+      direction: 'income',
+      category: 'Income',
+      paymentMode: 'bank',
+      occurredAt: '2026-12-12T12:00:00.000Z',
+      rawClause: 'Received 5000',
+    },
+    {
+      id: 's4',
+      dropId: 'd4',
+      title: 'Old November item',
+      amount: 999,
+      currency: 'INR',
+      direction: 'expense',
+      category: 'Other',
+      paymentMode: 'cash',
+      occurredAt: '2026-11-25T10:00:00.000Z',
+      rawClause: 'Old 999',
+    },
+  ];
+
+  const summary = summarizeSpends(spends, NOW);
+  assert.equal(summary.todayExpense, 600);
+  assert.equal(summary.monthExpense, 1000);
+  assert.equal(summary.monthIncome, 5000);
+  assert.equal(summary.netMonthFlow, 4000);
+  assert.equal(summary.byCategory[0].category, 'Transport & Fuel');
+  assert.equal(summary.byCategory[0].sharePercent, 60);
+  assert.equal(formatInr(summary.monthExpense), '₹1,000');
+});
+
+test('NV-M02: consolidates bidirectional IOUs per person and excludes settled records', () => {
+  const ious: IouEntry[] = [
+    {
+      id: 'i1',
+      dropId: 'd1',
+      person: 'Aman',
+      personKey: 'aman',
+      direction: 'owed_to_me',
+      amount: 800,
+      currency: 'INR',
+      note: 'Dinner',
+      settled: false,
+      createdAt: NOW.toISOString(),
+      rawClause: 'Aman owes me 800 dinner',
+    },
+    {
+      id: 'i2',
+      dropId: 'd2',
+      person: 'aman',
+      personKey: 'aman',
+      direction: 'i_owe',
+      amount: 300,
+      currency: 'INR',
+      note: 'Cab',
+      settled: false,
+      createdAt: NOW.toISOString(),
+      rawClause: 'I owe Aman 300 cab',
+    },
+    {
+      id: 'i3',
+      dropId: 'd3',
+      person: 'Riya',
+      personKey: 'riya',
+      direction: 'i_owe',
+      amount: 450,
+      currency: 'INR',
+      note: 'Coffee',
+      settled: false,
+      createdAt: NOW.toISOString(),
+      rawClause: 'I owe Riya 450',
+    },
+    {
+      id: 'i4',
+      dropId: 'd4',
+      person: 'Vikram',
+      personKey: 'vikram',
+      direction: 'owed_to_me',
+      amount: 1000,
+      currency: 'INR',
+      note: 'Old loan',
+      settled: true,
+      createdAt: NOW.toISOString(),
+      settledAt: NOW.toISOString(),
+      rawClause: 'Vikram owes 1000',
+    },
+  ];
+
+  const agg = aggregatePeopleBalances(ious);
+  assert.equal(agg.people.length, 2);
+  assert.equal(agg.totalOwedToMe, 500); // Aman net 800 - 300 = 500
+  assert.equal(agg.totalIOwe, 450); // Riya -450
+  assert.equal(agg.netBalance, 50);
+
+  const settleMsg = formatSettleMessage(agg.people[0]);
+  assert.match(settleMsg, /Aman/);
+  assert.match(settleMsg, /₹500/);
+});
+
+test('NV-M03: buckets reminders cleanly and skips past alert offsets', () => {
+  const reminders: ReminderEntry[] = [
+    {
+      id: 'r1',
+      dropId: 'd1',
+      title: 'Overdue bill',
+      kind: 'bill_due',
+      dueAt: '2026-12-16T08:00:00.000Z',
+      duePrecision: 'exact_time',
+      alertOffsetsHours: [0],
+      completed: false,
+      createdAt: NOW.toISOString(),
+      notificationIds: [],
+      rawClause: 'Pay bill',
+    },
+    {
+      id: 'r2',
+      dropId: 'd2',
+      title: 'Cancel Netflix trial',
+      kind: 'trial_exit',
+      dueAt: '2026-12-18T18:00:00.000Z',
+      duePrecision: 'exact_time',
+      alertOffsetsHours: [48, 12, 0],
+      completed: false,
+      createdAt: NOW.toISOString(),
+      notificationIds: [],
+      rawClause: 'Cancel Netflix trial',
+    },
+  ];
+
+  const buckets = bucketReminders(reminders, NOW);
+  assert.equal(buckets.overdue.length, 1);
+  assert.equal(buckets.next7Days.length, 1);
+  assert.equal(buckets.activeTrialsCount, 1);
+
+  // For r2 (56 hours from NOW), 48h before (8h from NOW), 12h before, and 0h before are all future!
+  const alerts = computeAlertSchedule(reminders[1].dueAt, reminders[1].alertOffsetsHours, NOW, 'trial_exit');
+  assert.equal(alerts.length, 3);
+  assert.ok(alerts[0].getTime() > NOW.getTime());
+});
+
+test('NV-M04: buildSevenDayMetrics produces 7 ordered daily buckets ending today and sums daily expenses', () => {
+  const todayLocal = formatIsoDateLocal(NOW);
+  const yesterday = new Date(NOW.getFullYear(), NOW.getMonth(), NOW.getDate() - 1, 14, 0, 0);
+  const spends: SpendEntry[] = [
+    {
+      id: 's1',
+      dropId: 'd1',
+      title: 'Chai',
+      amount: 120,
+      currency: 'INR',
+      direction: 'expense',
+      category: 'Food & Dining',
+      paymentMode: 'upi',
+      occurredAt: NOW.toISOString(),
+      rawClause: '120 chai',
+    },
+    {
+      id: 's2',
+      dropId: 'd1',
+      title: 'Refund',
+      amount: 500,
+      currency: 'INR',
+      direction: 'income',
+      category: 'Shopping',
+      paymentMode: 'bank',
+      occurredAt: NOW.toISOString(),
+      rawClause: '500 refund',
+    },
+    {
+      id: 's3',
+      dropId: 'd2',
+      title: 'Fuel',
+      amount: 750,
+      currency: 'INR',
+      direction: 'expense',
+      category: 'Transport & Fuel',
+      paymentMode: 'upi',
+      occurredAt: yesterday.toISOString(),
+      rawClause: '750 fuel',
+    },
+  ];
+
+  const metrics = buildSevenDayMetrics(spends, NOW);
+  assert.equal(metrics.length, 7);
+  assert.equal(metrics[6].dateISO, todayLocal);
+  assert.equal(metrics[6].amount, 120);
+  assert.equal(metrics[5].amount, 750);
+  assert.equal(metrics[0].amount, 0);
+});
+
+test('NV-M05: simplifyGroupDebts minimizes multi-person trip settlement paths accurately', () => {
+  const members = ['You', 'Aman', 'Riya'];
+  const expenses: GroupExpenseEntry[] = [
+    {
+      id: 'ge1',
+      title: 'Villa stay',
+      amount: 3000,
+      paidBy: 'You',
+      participants: ['You', 'Aman', 'Riya'],
+      dateLabel: '16 Dec',
+      category: 'Travel',
+    },
+    {
+      id: 'ge2',
+      title: 'Dinner',
+      amount: 1500,
+      paidBy: 'Aman',
+      participants: ['You', 'Aman', 'Riya'],
+      dateLabel: '16 Dec',
+      category: 'Food & Dining',
+    },
+  ];
+
+  const summary = simplifyGroupDebts(members, expenses);
+  assert.equal(summary.totalSpend, 4500);
+  assert.equal(summary.perHeadAvg, 1500);
+  assert.equal(summary.balances.You, 1500);
+  assert.equal(summary.balances.Aman, 0);
+  assert.equal(summary.balances.Riya, -1500);
+  assert.equal(summary.transfers.length, 1);
+  assert.deepEqual(summary.transfers[0], { from: 'Riya', to: 'You', amount: 1500 });
+});
+
+test('NV-M06: formats multi-currency amounts and settlement reminders cleanly', () => {
+  assert.equal(formatMoney(1250, 'INR'), '₹1,250');
+  assert.equal(formatMoney(1250.5, 'USD'), '$1,250.5');
+  assert.equal(formatMoney(98, 'EUR'), '€98');
+  assert.equal(formatMoney(45, 'GBP'), '£45');
+  assert.equal(formatMoney(300, 'AED'), 'AED 300');
+
+  const msg = formatSettleMessage(
+    {
+      person: 'Sam',
+      personKey: 'sam',
+      netAmount: 120,
+      openCount: 1,
+      entries: [],
+    },
+    'USD'
+  );
+  assert.match(msg, /\$120/);
+});

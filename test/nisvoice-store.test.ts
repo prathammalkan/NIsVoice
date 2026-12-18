@@ -1,0 +1,202 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseDropInput } from '../src/lib/nisvoice/parser.ts';
+import { MemoryStorageDriver } from '../src/lib/nisvoice/storage.ts';
+import { NisVoiceStore } from '../src/lib/nisvoice/store.ts';
+
+const NOW = new Date('2026-12-16T10:00:00.000Z');
+
+test('NV-S01: commits multi-pillar drop atomically and survives full store reload', async () => {
+  const driver = new MemoryStorageDriver();
+  const storeA = new NisVoiceStore(driver);
+  await storeA.hydrate();
+
+  const raw =
+    'Paid 320 chai and lunch via UPI, Aman owes me 700 dinner, Netflix 7 day trial ends Sunday, wifi password Nis@99';
+  const parsed = parseDropInput(raw, NOW);
+  const committed = await storeA.commitDrop(raw, parsed.drafts, 'voice', NOW);
+
+  assert.equal(committed.spends.length, 1);
+  assert.equal(committed.ious.length, 1);
+  assert.equal(committed.reminders.length, 1);
+  assert.equal(committed.notes.length, 1);
+
+  const storeB = new NisVoiceStore(driver);
+  const reloaded = await storeB.hydrate();
+  assert.equal(reloaded.spends.length, 1);
+  assert.equal(reloaded.ious.length, 1);
+  assert.equal(reloaded.reminders.length, 1);
+  assert.equal(reloaded.notes.length, 1);
+  assert.equal(reloaded.drops.length, 1);
+  assert.equal(reloaded.drops[0].source, 'voice');
+});
+
+test('NV-S02: undoDrop removes all child records cleanly and returns notification IDs', async () => {
+  const driver = new MemoryStorageDriver();
+  const store = new NisVoiceStore(driver);
+
+  const raw = 'Spent 150 auto, remind me call doctor tomorrow 9am';
+  const parsed = parseDropInput(raw, NOW);
+  const committed = await store.commitDrop(raw, parsed.drafts, 'text', NOW);
+  await store.attachReminderNotificationIds(committed.reminders[0].id, [101, 102]);
+
+  const undo = await store.undoDrop(committed.drop.id);
+  assert.equal(undo.removedCount, 2);
+  assert.deepEqual(undo.cancelledNotificationIds, [101, 102]);
+  assert.equal(store.getSnapshot().spends.length, 0);
+  assert.equal(store.getSnapshot().reminders.length, 0);
+  assert.equal(store.getSnapshot().drops.length, 0);
+});
+
+test('NV-S03: settlePerson resolves only matching person IOUs case-insensitively', async () => {
+  const driver = new MemoryStorageDriver();
+  const store = new NisVoiceStore(driver);
+
+  const parsed = parseDropInput('Aman owes me 500 lunch, Riya owes me 300 cab, I owe Aman 100 tea', NOW);
+  await store.commitDrop('batch', parsed.drafts, 'text', NOW);
+
+  const count = await store.settlePerson('AMAN');
+  assert.equal(count, 2);
+
+  const remainingOpen = store.getSnapshot().ious.filter((i) => !i.settled);
+  assert.equal(remainingOpen.length, 1);
+  assert.equal(remainingOpen[0].person, 'Riya');
+});
+
+test('NV-S04: exports backup JSON, merges imports without duplicates, and rejects corrupt payloads safely', async () => {
+  const driver = new MemoryStorageDriver();
+  const storeA = new NisVoiceStore(driver);
+  const parsedA = parseDropInput('Paid 250 petrol, gate code 4491', NOW);
+  await storeA.commitDrop('a', parsedA.drafts, 'text', NOW);
+
+  const exported = storeA.exportBackupJson(NOW);
+
+  const storeB = new NisVoiceStore(new MemoryStorageDriver());
+  const parsedB = parseDropInput('Paid 99 coffee', NOW);
+  await storeB.commitDrop('b', parsedB.drafts, 'text', NOW);
+
+  const mergeRes = await storeB.importBackupJson(exported, 'merge');
+  assert.equal(mergeRes.ok, true);
+  assert.equal(storeB.getSnapshot().spends.length, 2);
+  assert.equal(storeB.getSnapshot().notes.length, 1);
+
+  // Re-importing same backup should deduplicate by ID cleanly
+  await storeB.importBackupJson(exported, 'merge');
+  assert.equal(storeB.getSnapshot().spends.length, 2);
+
+  // Corrupt JSON must not touch existing state
+  const badRes = await storeB.importBackupJson('{"bad": true}');
+  assert.equal(badRes.ok, false);
+  assert.equal(storeB.getSnapshot().spends.length, 2);
+});
+
+test('NV-S05: instant offline vault search matches tags, categories, people, and notes', async () => {
+  const store = new NisVoiceStore(new MemoryStorageDriver());
+  const parsed = parseDropInput(
+    'Paid 450 petrol via UPI, Aman owes me 600 dinner, gate code 4491 #home, remind me cancel Prime Sunday',
+    NOW
+  );
+  await store.commitDrop('search seed', parsed.drafts, 'text', NOW);
+
+  assert.equal(store.searchVault('#home').notes.length, 1);
+  assert.equal(store.searchVault('aman').ious.length, 1);
+  assert.equal(store.searchVault('transport').spends.length, 1);
+  assert.equal(store.searchVault('prime').reminders.length, 1);
+});
+
+test('NV-S06: updates device settings cleanly and clearAllData resets workspace', async () => {
+  const driver = new MemoryStorageDriver();
+  const store = new NisVoiceStore(driver);
+  await store.updateSettings({ userName: 'Pratham', hapticsEnabled: false, onboardingSeen: true });
+  const parsed = parseDropInput('Paid 100 tea, remind me pay rent tomorrow', NOW);
+  const res = await store.commitDrop('clear test', parsed.drafts, 'text', NOW);
+  await store.attachReminderNotificationIds(res.reminders[0].id, [77]);
+
+  assert.equal(store.getSnapshot().settings.userName, 'Pratham');
+  assert.equal(store.getSnapshot().settings.hapticsEnabled, false);
+
+  const cancelled = await store.clearAllData();
+  assert.deepEqual(cancelled, [77]);
+  assert.equal(store.getSnapshot().spends.length, 0);
+  assert.equal(store.getSnapshot().reminders.length, 0);
+  assert.equal(store.getSnapshot().settings.onboardingSeen, false);
+});
+
+test('NV-S07: updates existing spend, IOU, and reminder entries cleanly across reloads', async () => {
+  const driver = new MemoryStorageDriver();
+  const storeA = new NisVoiceStore(driver);
+  await storeA.hydrate();
+
+  const parsed = parseDropInput('Paid 200 coffee, Aman owes me 500 lunch, Cancel Netflix trial Sunday', NOW);
+  const res = await storeA.commitDrop('edit baseline', parsed.drafts, 'text', NOW);
+
+  await storeA.updateSpend({
+    ...res.spends[0],
+    title: 'Specialty Coffee',
+    amount: 350,
+    category: 'Food & Dining',
+  });
+  await storeA.updateIou({
+    ...res.ious[0],
+    person: 'Aman Verma',
+    personKey: 'aman verma',
+    amount: 650,
+  });
+  await storeA.updateReminder({
+    ...res.reminders[0],
+    title: 'Cancel Netflix Pro trial',
+  });
+
+  const storeB = new NisVoiceStore(driver);
+  const snapB = await storeB.hydrate();
+  assert.equal(snapB.spends[0].title, 'Specialty Coffee');
+  assert.equal(snapB.spends[0].amount, 350);
+  assert.equal(snapB.ious[0].person, 'Aman Verma');
+  assert.equal(snapB.ious[0].amount, 650);
+  assert.equal(snapB.reminders[0].title, 'Cancel Netflix Pro trial');
+});
+
+test('NV-S08: persists trip groups, expenses, settlement toggles, recurring events, and demo workspace', async () => {
+  const driver = new MemoryStorageDriver();
+  const storeA = new NisVoiceStore(driver);
+  await storeA.hydrate();
+
+  const group = await storeA.createTripGroup('Coorg Weekend', 'Jan 10–12', ['You', 'Kabir']);
+  await storeA.addGroupExpense(group.id, {
+    title: 'Coffee plantation cab',
+    amount: 1800,
+    paidBy: 'You',
+    participants: ['You', 'Kabir'],
+    dateLabel: '16 Dec',
+    category: 'Travel',
+  });
+  await storeA.toggleGroupSettlementPath(group.id, 'Kabir->You');
+
+  const rec = await storeA.addRecurringEvent(
+    {
+      title: 'SIP Debit',
+      type: 'EMI / Bill',
+      amount: 5000,
+      dayOfMonth: 5,
+      autopayMode: 'upi',
+    },
+    NOW
+  );
+
+  const storeB = new NisVoiceStore(driver);
+  const snapB = await storeB.hydrate();
+  assert.equal(snapB.tripGroups.length, 1);
+  assert.equal(snapB.tripGroups[0].expenses.length, 1);
+  assert.deepEqual(snapB.tripGroups[0].settledPathKeys, ['Kabir->You']);
+  assert.equal(snapB.recurringEvents.length, 1);
+  assert.equal(snapB.recurringEvents[0].title, 'SIP Debit');
+
+  await storeB.deleteRecurringEvent(rec.id);
+  assert.equal(storeB.getSnapshot().recurringEvents.length, 0);
+
+  const demoReminders = await storeB.seedDemoWorkspace(NOW);
+  assert.ok(demoReminders.length >= 3);
+  assert.ok(storeB.getSnapshot().tripGroups.length >= 1);
+  assert.ok(storeB.getSnapshot().recurringEvents.length >= 1);
+  assert.ok(storeB.getSnapshot().spends.length >= 5);
+});

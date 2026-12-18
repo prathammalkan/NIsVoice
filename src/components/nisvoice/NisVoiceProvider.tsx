@@ -1,0 +1,1184 @@
+"use client";
+
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import { App } from "@capacitor/app";
+import {
+  attachNativeOAuthCallbackListener,
+  deleteCloudAccountAndData,
+  pullSnapshotFromSupabase,
+  pushSnapshotToSupabase,
+  signOutCloudSync,
+} from "@/lib/nisvoice/sync/supabase-sync";
+import {
+  cancelReminderAlarms,
+  checkBiometricAvailable,
+  clearBiometricVaultKey,
+  hapticMedium,
+  hapticSuccess,
+  hapticTap,
+  initNativeLifecycle,
+  isNativeApp,
+  scheduleReminderAlarms,
+  storeBiometricVaultKey,
+  syncNativeChrome,
+  syncPrivacyScreen,
+  unlockBiometricVaultKey,
+  type BiometryCapability,
+} from "@/lib/nisvoice/native";
+import { formatMoney } from "@/lib/nisvoice/ledger-math";
+import {
+  copySensitiveText,
+  exportJsonBackupFile,
+  shareTextMessage,
+} from "@/lib/nisvoice/native/share";
+import {
+  decryptSecretWithPin,
+  encryptSecretWithPin,
+  generateVaultMasterKey,
+  hashDevicePin,
+  verifyDevicePin,
+} from "@/lib/nisvoice/security";
+import {
+  createEmptySnapshot,
+  IndexedDbStorageDriver,
+  type NisVoiceSettings,
+  type NisVoiceSnapshot,
+} from "@/lib/nisvoice/storage";
+import { NisVoiceStore } from "@/lib/nisvoice/store";
+import type {
+  GroupExpenseEntry,
+  IouEntry,
+  ParsedActionDraft,
+  RecurringEvent,
+  ReminderEntry,
+  SpendEntry,
+  TripGroup,
+} from "@/lib/nisvoice/types";
+
+export type NisVoiceTab = "capture" | "today" | "money" | "vault";
+export type ThemePreference = "system" | "light" | "dark";
+
+export interface ToastState {
+  id: string;
+  message: string;
+  undoDropId?: string;
+}
+
+interface NisVoiceContextValue {
+  snapshot: NisVoiceSnapshot;
+  hydrated: boolean;
+  isLocked: boolean;
+  isManualLock: boolean;
+  biometricAvailable: boolean;
+  biometryCapability: BiometryCapability;
+  failedLockAttempts: number;
+  lockCooldownUntil: number | null;
+  activeTab: NisVoiceTab;
+  setActiveTab: (tab: NisVoiceTab) => void;
+  composerText: string;
+  setComposerText: (value: string) => void;
+  prefillCapture: (text: string) => void;
+  toast: ToastState | null;
+  dismissToast: () => void;
+  themePreference: ThemePreference;
+  setThemePreference: (pref: ThemePreference) => void;
+  saveDrop: (
+    rawText: string,
+    drafts: ParsedActionDraft[],
+    source: "voice" | "text" | "ai"
+  ) => Promise<void>;
+  undoDrop: (dropId: string) => Promise<void>;
+  toggleReminder: (reminderId: string) => Promise<void>;
+  settlePerson: (personKey: string, personName: string) => Promise<void>;
+  shareMessage: (title: string, text: string) => Promise<void>;
+  copyNoteSecret: (text: string) => Promise<void>;
+  togglePinNote: (noteId: string) => Promise<void>;
+  deleteEntry: (
+    kind: "spend" | "iou" | "reminder" | "note",
+    id: string
+  ) => Promise<void>;
+  updateSpend: (entry: SpendEntry) => Promise<void>;
+  updateIou: (entry: IouEntry) => Promise<void>;
+  updateReminder: (entry: ReminderEntry) => Promise<void>;
+  createTripGroup: (
+    name: string,
+    dateRange: string,
+    members: string[]
+  ) => Promise<TripGroup>;
+  addGroupExpense: (
+    groupId: string,
+    expense: Omit<GroupExpenseEntry, "id">
+  ) => Promise<void>;
+  toggleGroupSettlementPath: (
+    groupId: string,
+    pathKey: string
+  ) => Promise<void>;
+  addRecurringEvent: (
+    event: Omit<RecurringEvent, "id" | "createdAt">
+  ) => Promise<RecurringEvent>;
+  deleteRecurringEvent: (id: string) => Promise<void>;
+  updateSettings: (patch: Partial<NisVoiceSettings>) => Promise<void>;
+  setupPinLock: (pin: string, enableBiometrics: boolean) => Promise<void>;
+  disablePinLock: (currentPin: string) => Promise<boolean>;
+  setBiometricLock: (enabled: boolean) => Promise<void>;
+  unlockWithPin: (pin: string) => Promise<boolean>;
+  unlockWithBiometrics: () => Promise<boolean>;
+  lockAppNow: () => void;
+  exportBackup: (currentPin?: string) => Promise<boolean>;
+  exportEncryptedBackup: (passphrase: string) => Promise<void>;
+  importBackup: (
+    rawJson: string,
+    mode: "replace" | "merge",
+    passphrase?: string
+  ) => Promise<{ ok: boolean; needsPassphrase?: boolean; error?: string }>;
+  syncCloudTwoWay: () => Promise<{ ok: boolean; message: string }>;
+  signOutCloud: () => Promise<void>;
+  deleteCloudAccount: () => Promise<{ ok: boolean; message: string }>;
+  loadSampleDay: () => Promise<void>;
+  eraseAllData: () => Promise<void>;
+}
+
+const NisVoiceContext = createContext<NisVoiceContextValue | null>(null);
+
+const THEME_KEY = "nisvoice_theme_pref";
+const THEME_EVENT = "nisvoice-theme-change";
+const LOCK_HINT_KEY = "nisvoice_lock_hint";
+
+function readLockHint(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(LOCK_HINT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeLockHint(enabled: boolean): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (enabled) window.localStorage.setItem(LOCK_HINT_KEY, "1");
+    else window.localStorage.removeItem(LOCK_HINT_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+function readThemeSnapshot(): ThemePreference {
+  if (typeof window === "undefined") return "system";
+  try {
+    const val = window.localStorage.getItem(THEME_KEY);
+    if (val === "light" || val === "dark" || val === "system") return val;
+  } catch {
+    // Ignore
+  }
+  return "system";
+}
+
+function subscribeThemeSnapshot(listener: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const handler = () => listener();
+  window.addEventListener("storage", handler);
+  window.addEventListener(THEME_EVENT, handler);
+  return () => {
+    window.removeEventListener("storage", handler);
+    window.removeEventListener(THEME_EVENT, handler);
+  };
+}
+
+function scrollMainToTop(): void {
+  if (typeof document !== "undefined") {
+    document.querySelector("main")?.scrollTo({ top: 0, left: 0 });
+  }
+  if (typeof window !== "undefined") {
+    window.scrollTo(0, 0);
+  }
+}
+
+export function NisVoiceProvider({ children }: { children: React.ReactNode }) {
+  const [driver] = useState(() => new IndexedDbStorageDriver());
+  const [store] = useState(
+    () => new NisVoiceStore(driver, createEmptySnapshot())
+  );
+
+  const [snapshot, setSnapshot] = useState<NisVoiceSnapshot>(() =>
+    store.getSnapshot()
+  );
+  const [hydrated, setHydrated] = useState(false);
+  const [isLocked, setIsLocked] = useState<boolean>(() => readLockHint());
+  const [isManualLock, setIsManualLock] = useState(false);
+  const [biometryCapability, setBiometryCapability] = useState<BiometryCapability>({
+    available: false,
+    strong: false,
+    faceSupported: false,
+    fingerprintSupported: false,
+    biometryType: "none",
+    label: "Biometric",
+  });
+  const biometricAvailable = biometryCapability.available;
+  const [failedLockAttempts, setFailedLockAttempts] = useState(0);
+  const backgroundedAtRef = useRef<number | null>(null);
+  const graceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [lockCooldownUntil, setLockCooldownUntil] = useState<number | null>(null);
+  const [activeTab, setActiveTabState] = useState<NisVoiceTab>("capture");
+  const [composerText, setComposerText] = useState("");
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const themePreference = useSyncExternalStore(
+    subscribeThemeSnapshot,
+    readThemeSnapshot,
+    () => "system" as const
+  );
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = useCallback((message: string, undoDropId?: string) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast({ id: String(Date.now()), message, undoDropId });
+    toastTimerRef.current = setTimeout(() => {
+      setToast(null);
+    }, undoDropId ? 4500 : 1800);
+  }, []);
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToast(null);
+  }, []);
+
+  // Hydrate on-device IndexedDB + lock guard state + biometric hardware capability
+  useEffect(() => {
+    const unsubscribe = store.subscribe((next) => {
+      setSnapshot(next);
+    });
+
+    Promise.all([driver.peekSealedState(), driver.loadLockGuard(), store.hydrate()])
+      .then(([sealed, guard, loaded]) => {
+        setFailedLockAttempts(guard.failedAttempts);
+        setLockCooldownUntil(guard.cooldownUntil);
+        setHydrated(true);
+        const lockActive = Boolean(
+          sealed || (loaded.settings.lockEnabled && loaded.settings.pinHash)
+        );
+        writeLockHint(lockActive);
+        setIsLocked(lockActive);
+        const sec = sealed ? sealed.publicSettings : loaded.settings;
+        void syncPrivacyScreen(sec.privacyScreenEnabled);
+      })
+      .catch(() => {
+        setHydrated(true);
+        setIsLocked(false);
+      });
+
+    void checkBiometricAvailable().then((res) => {
+      setBiometryCapability(res);
+    });
+
+    if (
+      !isNativeApp() &&
+      typeof window !== "undefined" &&
+      "serviceWorker" in navigator
+    ) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+
+    return () => {
+      unsubscribe();
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, [driver, store]);
+
+  // Listen for mobile OAuth PKCE deep link redirect (nisvoice://auth-callback?code=...)
+  useEffect(() => {
+    return attachNativeOAuthCallbackListener((email) => {
+      if (email) {
+        showToast(`Signed in as ${email}`);
+      }
+    });
+  }, [showToast]);
+
+  // Re-lock cleanly & wipe decrypted memory on background using autoLockGraceSeconds
+  useEffect(() => {
+    const clearGraceTimer = () => {
+      if (graceTimerRef.current) {
+        clearTimeout(graceTimerRef.current);
+        graceTimerRef.current = null;
+      }
+    };
+
+    const engageBackgroundLock = () => {
+      clearGraceTimer();
+      backgroundedAtRef.current = null;
+      const s = store.getSnapshot().settings;
+      if (s.lockEnabled && s.pinHash) {
+        driver.setSealContext(null);
+        store.wipeMemoryForLock(s);
+        setIsManualLock(false);
+        setIsLocked(true);
+      }
+    };
+
+    const handleBackgrounded = () => {
+      const s = store.getSnapshot().settings;
+      if (!s.lockEnabled || !s.pinHash) return;
+      const graceMs = (s.autoLockGraceSeconds ?? 0) * 1000;
+      backgroundedAtRef.current = Date.now();
+      clearGraceTimer();
+      if (graceMs <= 0) {
+        engageBackgroundLock();
+      } else {
+        graceTimerRef.current = setTimeout(engageBackgroundLock, graceMs);
+      }
+    };
+
+    const handleForegrounded = () => {
+      clearGraceTimer();
+      void checkBiometricAvailable().then(setBiometryCapability);
+      const bgAt = backgroundedAtRef.current;
+      backgroundedAtRef.current = null;
+      if (bgAt === null) return;
+      const s = store.getSnapshot().settings;
+      if (!s.lockEnabled || !s.pinHash) return;
+      const graceMs = (s.autoLockGraceSeconds ?? 0) * 1000;
+      if (Date.now() - bgAt >= graceMs) {
+        engageBackgroundLock();
+      }
+    };
+
+    if (isNativeApp()) {
+      let handlePromise = App.addListener("appStateChange", ({ isActive }) => {
+        if (!isActive) handleBackgrounded();
+        else handleForegrounded();
+      });
+      return () => {
+        clearGraceTimer();
+        void handlePromise.then((h) => h.remove()).catch(() => {});
+        handlePromise = undefined as never;
+      };
+    }
+
+    if (typeof document === "undefined") return;
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        handleBackgrounded();
+      } else if (document.visibilityState === "visible") {
+        handleForegrounded();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearGraceTimer();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [driver, store]);
+
+  // Keep PrivacyScreen synchronized with setting
+  useEffect(() => {
+    if (!hydrated) return;
+    void syncPrivacyScreen(snapshot.settings.privacyScreenEnabled);
+  }, [hydrated, snapshot.settings.privacyScreenEnabled]);
+
+  // Theme & Capacitor StatusBar sync
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+
+    const applyTheme = () => {
+      const isDark =
+        themePreference === "dark" ||
+        (themePreference === "system" && media.matches);
+      document.documentElement.classList.toggle("dark", isDark);
+      void syncNativeChrome(isDark);
+    };
+
+    applyTheme();
+    media.addEventListener("change", applyTheme);
+    return () => media.removeEventListener("change", applyTheme);
+  }, [themePreference]);
+
+  // Native SplashScreen + Android Back Button
+  useEffect(() => {
+    let cleanup: (() => void) | undefined;
+    void initNativeLifecycle(() => {
+      if (activeTab !== "capture") {
+        setActiveTabState("capture");
+        scrollMainToTop();
+        return true;
+      }
+      return false;
+    }).then((fn) => {
+      cleanup = fn;
+    });
+    return () => cleanup?.();
+  }, [activeTab]);
+
+  const setThemePreference = useCallback((pref: ThemePreference) => {
+    try {
+      window.localStorage.setItem(THEME_KEY, pref);
+      window.dispatchEvent(new Event(THEME_EVENT));
+    } catch {
+      // Ignore
+    }
+  }, []);
+
+  const setActiveTab = useCallback(
+    (tab: NisVoiceTab) => {
+      setActiveTabState(tab);
+      setToast((prev) => (prev && !prev.undoDropId ? null : prev));
+      scrollMainToTop();
+      void hapticTap(store.getSnapshot().settings.hapticsEnabled);
+    },
+    [store]
+  );
+
+  const prefillCapture = useCallback((text: string) => {
+    setComposerText(text);
+    setActiveTabState("capture");
+    scrollMainToTop();
+  }, []);
+
+  const saveDrop = useCallback(
+    async (
+      rawText: string,
+      drafts: ParsedActionDraft[],
+      source: "voice" | "text" | "ai"
+    ) => {
+      const committed = await store.commitDrop(rawText, drafts, source);
+
+      for (const rem of committed.reminders) {
+        const ids = await scheduleReminderAlarms(
+          rem,
+          store.getSnapshot().settings.notificationsEnabled
+        );
+        if (ids.length > 0) {
+          await store.attachReminderNotificationIds(rem.id, ids);
+        }
+      }
+
+      void hapticSuccess(store.getSnapshot().settings.hapticsEnabled);
+      const count = drafts.length;
+      showToast(
+        `Saved ${count} ${count === 1 ? "item" : "items"} on device`,
+        committed.drop.id
+      );
+    },
+    [showToast, store]
+  );
+
+  const undoDrop = useCallback(
+    async (dropId: string) => {
+      const res = await store.undoDrop(dropId);
+      if (res.cancelledNotificationIds.length > 0) {
+        await cancelReminderAlarms(res.cancelledNotificationIds);
+      }
+      void hapticMedium(store.getSnapshot().settings.hapticsEnabled);
+      showToast(`Undid ${res.removedCount} item${res.removedCount === 1 ? "" : "s"}`);
+    },
+    [showToast, store]
+  );
+
+  const toggleReminder = useCallback(
+    async (reminderId: string) => {
+      const wasCompleted = store
+        .getSnapshot()
+        .reminders.find((r) => r.id === reminderId)?.completed;
+      const cancelledIds = await store.toggleReminderComplete(reminderId);
+      if (cancelledIds.length > 0) {
+        await cancelReminderAlarms(cancelledIds);
+      } else if (wasCompleted) {
+        const updated = store
+          .getSnapshot()
+          .reminders.find((r) => r.id === reminderId);
+        if (updated) {
+          const newIds = await scheduleReminderAlarms(
+            updated,
+            store.getSnapshot().settings.notificationsEnabled
+          );
+          if (newIds.length > 0) {
+            await store.attachReminderNotificationIds(updated.id, newIds);
+          }
+        }
+      }
+      void hapticSuccess(store.getSnapshot().settings.hapticsEnabled);
+    },
+    [store]
+  );
+
+  const settlePerson = useCallback(
+    async (personKey: string, personName: string) => {
+      await store.settlePerson(personKey);
+      void hapticSuccess(store.getSnapshot().settings.hapticsEnabled);
+      showToast(`Settled all open balances with ${personName}`);
+    },
+    [showToast, store]
+  );
+
+  const shareMessage = useCallback(
+    async (title: string, text: string) => {
+      const mode = await shareTextMessage(title, text);
+      void hapticTap(store.getSnapshot().settings.hapticsEnabled);
+      if (mode === "copied") {
+        showToast("Copied to clipboard");
+      }
+    },
+    [showToast, store]
+  );
+
+  const copyNoteSecret = useCallback(
+    async (text: string) => {
+      const clearSec = store.getSnapshot().settings.clipboardClearSeconds ?? 30;
+      const ok = await copySensitiveText(text, clearSec);
+      void hapticTap(store.getSnapshot().settings.hapticsEnabled);
+      showToast(
+        ok
+          ? clearSec > 0
+            ? `Copied privately · Auto-clears in ${clearSec}s`
+            : "Copied privately to clipboard"
+          : "Clipboard unavailable"
+      );
+    },
+    [showToast, store]
+  );
+
+  const togglePinNote = useCallback(
+    async (noteId: string) => {
+      await store.toggleNotePinned(noteId);
+      void hapticTap(store.getSnapshot().settings.hapticsEnabled);
+    },
+    [store]
+  );
+
+  const deleteEntry = useCallback(
+    async (kind: "spend" | "iou" | "reminder" | "note", id: string) => {
+      const cancelledIds = await store.deleteItem(kind, id);
+      if (cancelledIds.length > 0) {
+        await cancelReminderAlarms(cancelledIds);
+      }
+      void hapticTap(store.getSnapshot().settings.hapticsEnabled);
+      showToast("Deleted");
+    },
+    [showToast, store]
+  );
+
+  const updateSpend = useCallback(
+    async (entry: SpendEntry) => {
+      await store.updateSpend(entry);
+      void hapticSuccess(store.getSnapshot().settings.hapticsEnabled);
+      showToast("Spend updated");
+    },
+    [showToast, store]
+  );
+
+  const updateIou = useCallback(
+    async (entry: IouEntry) => {
+      await store.updateIou(entry);
+      void hapticSuccess(store.getSnapshot().settings.hapticsEnabled);
+      showToast("Split updated");
+    },
+    [showToast, store]
+  );
+
+  const updateReminder = useCallback(
+    async (entry: ReminderEntry) => {
+      const prev = store.getSnapshot().reminders.find((r) => r.id === entry.id);
+      if (prev?.notificationIds && prev.notificationIds.length > 0) {
+        await cancelReminderAlarms(prev.notificationIds);
+      }
+      await store.updateReminder(entry);
+      if (!entry.completed) {
+        const newIds = await scheduleReminderAlarms(
+          entry,
+          store.getSnapshot().settings.notificationsEnabled
+        );
+        if (newIds.length > 0) {
+          await store.attachReminderNotificationIds(entry.id, newIds);
+        }
+      }
+      void hapticSuccess(store.getSnapshot().settings.hapticsEnabled);
+      showToast("Alert updated");
+    },
+    [showToast, store]
+  );
+
+  const createTripGroup = useCallback(
+    async (name: string, dateRange: string, members: string[]) => {
+      const group = await store.createTripGroup(name, dateRange, members);
+      void hapticSuccess(store.getSnapshot().settings.hapticsEnabled);
+      showToast(`Created group ${group.name}`);
+      return group;
+    },
+    [showToast, store]
+  );
+
+  const addGroupExpense = useCallback(
+    async (groupId: string, expense: Omit<GroupExpenseEntry, "id">) => {
+      await store.addGroupExpense(groupId, expense);
+      void hapticSuccess(store.getSnapshot().settings.hapticsEnabled);
+      showToast(
+        `Added ${formatMoney(expense.amount, store.getSnapshot().settings.currency ?? "INR")} to group`
+      );
+    },
+    [showToast, store]
+  );
+
+  const toggleGroupSettlementPath = useCallback(
+    async (groupId: string, pathKey: string) => {
+      await store.toggleGroupSettlementPath(groupId, pathKey);
+      void hapticSuccess(store.getSnapshot().settings.hapticsEnabled);
+    },
+    [store]
+  );
+
+  const addRecurringEvent = useCallback(
+    async (event: Omit<RecurringEvent, "id" | "createdAt">) => {
+      const created = await store.addRecurringEvent(event);
+      void hapticSuccess(store.getSnapshot().settings.hapticsEnabled);
+      showToast(`Scheduled ${created.title}`);
+      return created;
+    },
+    [showToast, store]
+  );
+
+  const deleteRecurringEvent = useCallback(
+    async (id: string) => {
+      await store.deleteRecurringEvent(id);
+      void hapticTap(store.getSnapshot().settings.hapticsEnabled);
+      showToast("Recurring alert removed");
+    },
+    [showToast, store]
+  );
+
+  const updateSettings = useCallback(
+    async (patch: Partial<NisVoiceSettings>) => {
+      await store.updateSettings(patch);
+    },
+    [store]
+  );
+
+  const setupPinLock = useCallback(
+    async (pin: string, enableBiometrics: boolean) => {
+      const hashed = await hashDevicePin(pin);
+      const vaultKey = generateVaultMasterKey();
+      const wrappedKeyPin = await encryptSecretWithPin(vaultKey, pin);
+      let bioStored = false;
+      let bioMethod: "strong" | "face" = "strong";
+      if (enableBiometrics && biometryCapability.available) {
+        const res = await storeBiometricVaultKey(
+          vaultKey,
+          biometryCapability.faceSupported
+        );
+        bioStored = res.ok;
+        if (res.method) bioMethod = res.method;
+      }
+
+      driver.setSealContext({ vaultKey, wrappedKeyPin });
+      await driver.saveLockGuard({ failedAttempts: 0, cooldownUntil: null });
+      setFailedLockAttempts(0);
+      setLockCooldownUntil(null);
+
+      await store.updateSettings({
+        lockEnabled: true,
+        biometricLockEnabled: bioStored,
+        biometricMethod: bioMethod,
+        pinSalt: hashed.salt,
+        pinHash: hashed.hash,
+        pinIterations: hashed.iterations,
+      });
+      writeLockHint(true);
+      void hapticSuccess(store.getSnapshot().settings.hapticsEnabled);
+      showToast(
+        enableBiometrics && biometryCapability.available && !bioStored
+          ? `Vault PIN enabled (${biometryCapability.label} skipped)`
+          : "Vault PIN lock enabled & workspace encrypted"
+      );
+    },
+    [biometryCapability, driver, showToast, store]
+  );
+
+  const disablePinLock = useCallback(
+    async (currentPin: string) => {
+      const s = store.getSnapshot().settings;
+      if (!s.lockEnabled || !s.pinHash) return true;
+      const verified = await verifyDevicePin(
+        currentPin,
+        s.pinSalt,
+        s.pinHash,
+        s.pinIterations
+      );
+      if (!verified) {
+        void hapticMedium(s.hapticsEnabled);
+        showToast("Incorrect current PIN");
+        return false;
+      }
+
+      await clearBiometricVaultKey();
+      driver.setSealContext(null);
+      await driver.saveLockGuard({ failedAttempts: 0, cooldownUntil: null });
+      setFailedLockAttempts(0);
+      setLockCooldownUntil(null);
+
+      await store.updateSettings({
+        lockEnabled: false,
+        biometricLockEnabled: false,
+        pinSalt: "",
+        pinHash: "",
+      });
+      writeLockHint(false);
+      setIsLocked(false);
+      void hapticMedium(store.getSnapshot().settings.hapticsEnabled);
+      showToast("Vault lock disabled");
+      return true;
+    },
+    [driver, showToast, store]
+  );
+
+  const setBiometricLock = useCallback(
+    async (enabled: boolean) => {
+      const s = store.getSnapshot().settings;
+      if (!s.lockEnabled) return;
+      if (enabled) {
+        if (!biometryCapability.available) return;
+        const vaultKey = driver.getSealContext()?.vaultKey;
+        if (!vaultKey) {
+          showToast("Unlock once with PIN first to bind Face / Biometric unlock");
+          return;
+        }
+        const res = await storeBiometricVaultKey(
+          vaultKey,
+          biometryCapability.faceSupported
+        );
+        if (!res.ok) {
+          showToast(`Could not verify ${biometryCapability.label}`);
+          return;
+        }
+        await store.updateSettings({
+          biometricLockEnabled: true,
+          biometricMethod: res.method ?? "strong",
+        });
+        void hapticSuccess(s.hapticsEnabled);
+        showToast(`${biometryCapability.label} unlock enabled`);
+      } else {
+        await clearBiometricVaultKey();
+        await store.updateSettings({ biometricLockEnabled: false });
+        void hapticTap(s.hapticsEnabled);
+        showToast("Face / Biometric unlock disabled");
+      }
+    },
+    [biometryCapability, driver, showToast, store]
+  );
+
+  const unlockWithPin = useCallback(
+    async (candidate: string) => {
+      const guard = await driver.loadLockGuard();
+      const nowMs = Date.now();
+      if (guard.cooldownUntil && nowMs < guard.cooldownUntil) {
+        setFailedLockAttempts(guard.failedAttempts);
+        setLockCooldownUntil(guard.cooldownUntil);
+        return false;
+      }
+
+      const sealed = await driver.peekSealedState();
+      const s = sealed ? sealed.publicSettings : store.getSnapshot().settings;
+
+      const ok = await verifyDevicePin(
+        candidate,
+        s.pinSalt,
+        s.pinHash,
+        s.pinIterations
+      );
+
+      if (!ok) {
+        const nextAttempts = guard.failedAttempts + 1;
+        let nextCooldown: number | null = null;
+        if (nextAttempts >= 3 && nextAttempts % 3 === 0) {
+          const secs = nextAttempts >= 9 ? 600 : nextAttempts >= 6 ? 120 : 30;
+          nextCooldown = nowMs + secs * 1000;
+        }
+        await driver.saveLockGuard({
+          failedAttempts: nextAttempts,
+          cooldownUntil: nextCooldown,
+        });
+        setFailedLockAttempts(nextAttempts);
+        setLockCooldownUntil(nextCooldown);
+        void hapticMedium(s.hapticsEnabled);
+        return false;
+      }
+
+      await driver.saveLockGuard({ failedAttempts: 0, cooldownUntil: null });
+      setFailedLockAttempts(0);
+      setLockCooldownUntil(null);
+
+      if (sealed) {
+        const vaultKey = await decryptSecretWithPin(
+          sealed.wrappedKeyPin,
+          candidate
+        );
+        driver.setSealContext({ vaultKey, wrappedKeyPin: sealed.wrappedKeyPin });
+        await store.hydrate();
+      } else if (!driver.getSealContext()) {
+        // Transparently upgrade unsealed legacy PIN storage to AES-256 sealed storage
+        const vaultKey = generateVaultMasterKey();
+        const wrappedKeyPin = await encryptSecretWithPin(vaultKey, candidate);
+        driver.setSealContext({ vaultKey, wrappedKeyPin });
+        await store.updateSettings({});
+      }
+
+      setIsManualLock(false);
+      setIsLocked(false);
+      void hapticSuccess(s.hapticsEnabled);
+      return true;
+    },
+    [driver, store]
+  );
+
+  const unlockWithBiometrics = useCallback(async () => {
+    const guard = await driver.loadLockGuard();
+    if (guard.cooldownUntil && Date.now() < guard.cooldownUntil) {
+      setFailedLockAttempts(guard.failedAttempts);
+      setLockCooldownUntil(guard.cooldownUntil);
+      return false;
+    }
+
+    const sealed = await driver.peekSealedState();
+    const s = sealed ? sealed.publicSettings : store.getSnapshot().settings;
+    if (!s.lockEnabled || !s.biometricLockEnabled) {
+      return false;
+    }
+
+    const vaultKey = await unlockBiometricVaultKey(
+      `Unlock NisVoice with ${biometryCapability.label}`,
+      s.biometricMethod ?? "strong"
+    );
+    if (!vaultKey) {
+      return false;
+    }
+
+    if (sealed) {
+      driver.setSealContext({ vaultKey, wrappedKeyPin: sealed.wrappedKeyPin });
+      await store.hydrate();
+    }
+
+    await driver.saveLockGuard({ failedAttempts: 0, cooldownUntil: null });
+    setFailedLockAttempts(0);
+    setLockCooldownUntil(null);
+    setIsManualLock(false);
+    setIsLocked(false);
+    void hapticSuccess(s.hapticsEnabled);
+    return true;
+  }, [biometryCapability.label, driver, store]);
+
+  const lockAppNow = useCallback(() => {
+    const s = store.getSnapshot().settings;
+    if (s.lockEnabled && s.pinHash) {
+      driver.setSealContext(null);
+      store.wipeMemoryForLock(s);
+      setIsManualLock(true);
+      setIsLocked(true);
+      void hapticTap(s.hapticsEnabled);
+    }
+  }, [driver, store]);
+
+  const exportBackup = useCallback(
+    async (currentPin?: string) => {
+      const s = store.getSnapshot().settings;
+      if (s.lockEnabled && s.pinHash) {
+        if (!currentPin) {
+          showToast("Enter your Vault PIN to export unencrypted JSON");
+          return false;
+        }
+        const ok = await verifyDevicePin(
+          currentPin,
+          s.pinSalt,
+          s.pinHash,
+          s.pinIterations
+        );
+        if (!ok) {
+          void hapticMedium(s.hapticsEnabled);
+          showToast("Incorrect PIN — plaintext JSON export blocked");
+          return false;
+        }
+      }
+
+      const json = store.exportBackupJson();
+      const dateTag = new Date().toISOString().slice(0, 10);
+      const result = await exportJsonBackupFile(`nisvoice-backup-${dateTag}.json`, json);
+      if (result === "cancelled") {
+        showToast("Backup share cancelled");
+        return false;
+      }
+      void hapticSuccess(s.hapticsEnabled);
+      showToast(result === "shared" ? "Backup ready to save" : "Backup downloaded");
+      return true;
+    },
+    [showToast, store]
+  );
+
+  const exportEncryptedBackup = useCallback(
+    async (passphrase: string) => {
+      const encJson = await store.exportEncryptedBackupJson(passphrase);
+      const dateTag = new Date().toISOString().slice(0, 10);
+      const result = await exportJsonBackupFile(
+        `nisvoice-encrypted-${dateTag}.nisvoice.json`,
+        encJson
+      );
+      if (result === "cancelled") {
+        showToast("Encrypted backup share cancelled");
+        return;
+      }
+      void hapticSuccess(store.getSnapshot().settings.hapticsEnabled);
+      showToast(
+        result === "shared"
+          ? "AES-256 encrypted backup ready"
+          : "Encrypted backup downloaded"
+      );
+    },
+    [showToast, store]
+  );
+
+  const importBackup = useCallback(
+    async (rawJson: string, mode: "replace" | "merge", passphrase?: string) => {
+      const res = await store.importBackupJson(rawJson, mode, passphrase);
+      if (res.ok) {
+        void hapticSuccess(store.getSnapshot().settings.hapticsEnabled);
+        showToast(`Imported ${res.importedCount} items`);
+        return { ok: true };
+      }
+      const needsPassphrase = res.error.includes("Encrypted backup detected");
+      if (!needsPassphrase) showToast(res.error);
+      return { ok: false, needsPassphrase, error: res.error };
+    },
+    [showToast, store]
+  );
+
+  const syncCloudTwoWay = useCallback(async () => {
+    const syncPassphrase = store.getSnapshot().settings.cloudSyncPassphrase ?? "";
+    const pullRes = await pullSnapshotFromSupabase(syncPassphrase);
+    if (!pullRes.ok || !pullRes.items) {
+      const msg = pullRes.error ?? "Cloud pull failed";
+      showToast(msg);
+      return { ok: false, message: msg };
+    }
+
+    const cur = store.getSnapshot();
+    const hasLocalItems =
+      cur.spends.length + cur.ious.length + cur.reminders.length + cur.notes.length > 0;
+    if (
+      pullRes.userId &&
+      cur.settings.syncOwnerUserId &&
+      cur.settings.syncOwnerUserId !== pullRes.userId &&
+      hasLocalItems
+    ) {
+      const msg =
+        "Another Google account owns this local workspace. Erase data or switch accounts before syncing.";
+      showToast(msg);
+      return { ok: false, message: msg };
+    }
+
+    if (pullRes.userId && !cur.settings.syncOwnerUserId) {
+      await store.updateSettings({ syncOwnerUserId: pullRes.userId });
+    }
+
+    await store.mergeCloudItems(pullRes.items);
+    const mergedSnap = store.getSnapshot();
+
+    for (const rem of mergedSnap.reminders) {
+      if (!rem.completed && rem.notificationIds.length === 0) {
+        const ids = await scheduleReminderAlarms(
+          rem,
+          mergedSnap.settings.notificationsEnabled
+        );
+        if (ids.length > 0) {
+          await store.attachReminderNotificationIds(rem.id, ids);
+        }
+      }
+    }
+
+    const snapshotToPush = store.getSnapshot();
+    const pushRes = await pushSnapshotToSupabase(snapshotToPush);
+    if (pushRes.error) {
+      showToast(pushRes.error);
+      return { ok: false, message: pushRes.error };
+    }
+
+    if (snapshotToPush.deletedItemIds?.length) {
+      await store.clearDeletedTombstones(snapshotToPush.deletedItemIds);
+    }
+
+    void hapticSuccess(store.getSnapshot().settings.hapticsEnabled);
+    const msg = `Synced ${pushRes.syncedCount} items across cloud & device`;
+    showToast(msg);
+    return { ok: true, message: msg };
+  }, [showToast, store]);
+
+  const signOutCloud = useCallback(async () => {
+    await signOutCloudSync();
+    void hapticTap(store.getSnapshot().settings.hapticsEnabled);
+    showToast("Signed out from cloud sync (local data kept safe)");
+  }, [showToast, store]);
+
+  const deleteCloudAccount = useCallback(async () => {
+    const res = await deleteCloudAccountAndData();
+    if (!res.ok) {
+      showToast(res.message);
+      return res;
+    }
+    const cancelledIds = await store.clearAllData();
+    await clearBiometricVaultKey();
+    if (cancelledIds.length > 0) {
+      await cancelReminderAlarms(cancelledIds);
+    }
+    setFailedLockAttempts(0);
+    setLockCooldownUntil(null);
+    writeLockHint(false);
+    setIsManualLock(false);
+    setIsLocked(false);
+    void hapticMedium(true);
+    showToast(res.message);
+    return res;
+  }, [showToast, store]);
+
+  const loadSampleDay = useCallback(async () => {
+    const createdReminders = await store.seedDemoWorkspace();
+    const notificationsEnabled = store.getSnapshot().settings.notificationsEnabled;
+    for (const rem of createdReminders) {
+      const ids = await scheduleReminderAlarms(rem, notificationsEnabled);
+      if (ids.length > 0) {
+        await store.attachReminderNotificationIds(rem.id, ids);
+      }
+    }
+    void hapticSuccess(store.getSnapshot().settings.hapticsEnabled);
+    showToast("Demo workspace loaded");
+    setActiveTabState("capture");
+  }, [showToast, store]);
+
+  const eraseAllData = useCallback(async () => {
+    const cancelledIds = await store.clearAllData();
+    await clearBiometricVaultKey();
+    setFailedLockAttempts(0);
+    setLockCooldownUntil(null);
+    if (cancelledIds.length > 0) {
+      await cancelReminderAlarms(cancelledIds);
+    }
+    writeLockHint(false);
+    setIsLocked(false);
+    void hapticMedium(true);
+    showToast("All device data cleared");
+  }, [showToast, store]);
+
+  const value = useMemo<NisVoiceContextValue>(
+    () => ({
+      snapshot,
+      hydrated,
+      isLocked,
+      isManualLock,
+      biometricAvailable,
+      biometryCapability,
+      failedLockAttempts,
+      lockCooldownUntil,
+      activeTab,
+      setActiveTab,
+      composerText,
+      setComposerText,
+      prefillCapture,
+      toast,
+      dismissToast,
+      themePreference,
+      setThemePreference,
+      saveDrop,
+      undoDrop,
+      toggleReminder,
+      settlePerson,
+      shareMessage,
+      copyNoteSecret,
+      togglePinNote,
+      deleteEntry,
+      updateSpend,
+      updateIou,
+      updateReminder,
+      createTripGroup,
+      addGroupExpense,
+      toggleGroupSettlementPath,
+      addRecurringEvent,
+      deleteRecurringEvent,
+      updateSettings,
+      setupPinLock,
+      disablePinLock,
+      setBiometricLock,
+      unlockWithPin,
+      unlockWithBiometrics,
+      lockAppNow,
+      exportBackup,
+      exportEncryptedBackup,
+      importBackup,
+      syncCloudTwoWay,
+      signOutCloud,
+      deleteCloudAccount,
+      loadSampleDay,
+      eraseAllData,
+    }),
+    [
+      snapshot,
+      hydrated,
+      isLocked,
+      isManualLock,
+      biometricAvailable,
+      biometryCapability,
+      failedLockAttempts,
+      lockCooldownUntil,
+      activeTab,
+      setActiveTab,
+      composerText,
+      prefillCapture,
+      toast,
+      dismissToast,
+      themePreference,
+      setThemePreference,
+      saveDrop,
+      undoDrop,
+      toggleReminder,
+      settlePerson,
+      shareMessage,
+      copyNoteSecret,
+      togglePinNote,
+      deleteEntry,
+      updateSpend,
+      updateIou,
+      updateReminder,
+      createTripGroup,
+      addGroupExpense,
+      toggleGroupSettlementPath,
+      addRecurringEvent,
+      deleteRecurringEvent,
+      updateSettings,
+      setupPinLock,
+      disablePinLock,
+      setBiometricLock,
+      unlockWithPin,
+      unlockWithBiometrics,
+      lockAppNow,
+      exportBackup,
+      exportEncryptedBackup,
+      importBackup,
+      syncCloudTwoWay,
+      signOutCloud,
+      deleteCloudAccount,
+      loadSampleDay,
+      eraseAllData,
+    ]
+  );
+
+  return <NisVoiceContext.Provider value={value}>{children}</NisVoiceContext.Provider>;
+}
+
+export function useNisVoice(): NisVoiceContextValue {
+  const ctx = useContext(NisVoiceContext);
+  if (!ctx) {
+    throw new Error("useNisVoice must be used inside <NisVoiceProvider>");
+  }
+  return ctx;
+}

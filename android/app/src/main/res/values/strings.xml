@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">NisVoice</string>
+    <string name="title_activity_main">NisVoice</string>
+    <string name="package_name">com.nisvoice.app</string>
+    <string name="custom_url_scheme">nisvoice</string>
+</resources>

@@ -1,0 +1,75 @@
+name: NisVoice iOS Build (One-Step macOS)
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'Build mode (simulator or signed-ipa)'
+        required: true
+        default: 'simulator'
+        type: choice
+        options:
+          - simulator
+          - signed-ipa
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  ios-build:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: setup-node@v7
+        with:
+          node-version: 24.x
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build static web bundle & sync Capacitor iOS
+        run: npm run build && npx cap sync ios
+
+      - name: Build iOS Simulator Verification
+        if: ${{ github.event_name != 'push' && inputs.build_mode == 'simulator' }}
+        run: bash scripts/build-ios.sh --simulator
+
+      - name: Import Apple Signing Credentials & Build Signed IPA
+        if: ${{ github.event_name == 'push' || inputs.build_mode == 'signed-ipa' }}
+        env:
+          IOS_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_CERT_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_PROFILE_BASE64: ${{ secrets.APPLE_PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          if [ -z "$IOS_TEAM_ID" ] || [ -z "$APPLE_CERT_BASE64" ]; then
+            echo "Signing secrets not configured — running unsigned simulator verification build instead."
+            bash scripts/build-ios.sh --simulator
+            exit 0
+          fi
+          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
+          KEYCHAIN_PASS=$(openssl rand -hex 16)
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          echo "$APPLE_CERT_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$APPLE_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          if [ -n "$APPLE_PROFILE_BASE64" ]; then
+            mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+            echo "$APPLE_PROFILE_BASE64" | base64 --decode > ~/Library/MobileDevice/Provisioning\ Profiles/nisvoice.mobileprovision
+          fi
+          bash scripts/build-ios.sh
+
+      - name: Upload iOS IPA Artifact
+        if: ${{ hashFiles('ios/build/ipa/*.ipa') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: nisvoice-ios-ipa
+          path: ios/build/ipa/*.ipa

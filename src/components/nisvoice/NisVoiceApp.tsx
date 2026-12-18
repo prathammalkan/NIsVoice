@@ -1,0 +1,176 @@
+"use client";
+
+import React, { useMemo, useState } from "react";
+import { RotateCcw, Shield, X } from "lucide-react";
+import { BottomNav } from "@/components/nisvoice/BottomNav";
+import { CaptureTab } from "@/components/nisvoice/CaptureTab";
+import {
+  EditEntrySheet,
+  type EditSheetTarget,
+} from "@/components/nisvoice/EditEntrySheet";
+import { LockOverlay } from "@/components/nisvoice/LockOverlay";
+import { MoneyTab } from "@/components/nisvoice/MoneyTab";
+import {
+  NisVoiceProvider,
+  useNisVoice,
+} from "@/components/nisvoice/NisVoiceProvider";
+import { PrivacySheetModal } from "@/components/nisvoice/PrivacyPolicyDetails";
+import { TodayTab } from "@/components/nisvoice/TodayTab";
+import { VaultTab } from "@/components/nisvoice/VaultTab";
+import { aggregatePeopleBalances, bucketReminders } from "@/lib/nisvoice/ledger-math";
+import type { ParsedActionDraft } from "@/lib/nisvoice/types";
+
+function NisVoiceShell() {
+  const {
+    snapshot,
+    hydrated,
+    isLocked,
+    activeTab,
+    setActiveTab,
+    toast,
+    dismissToast,
+    undoDrop,
+    updateSpend,
+    updateIou,
+    updateReminder,
+  } = useNisVoice();
+
+  const [editRequest, setEditRequest] = useState<{
+    target: EditSheetTarget;
+    onDraftSave?: (index: number, nextDraft: ParsedActionDraft) => void;
+  } | null>(null);
+  const [showPrivacyModal, setShowPrivacyModal] = useState(false);
+
+  const radarBadge = useMemo(() => {
+    const buckets = bucketReminders(snapshot.reminders);
+    return buckets.overdue.length + buckets.today.length;
+  }, [snapshot.reminders]);
+
+  const splitsBadge = useMemo(
+    () => aggregatePeopleBalances(snapshot.ious).people.length,
+    [snapshot.ious]
+  );
+
+  if (!hydrated) {
+    return (
+      <div className="flex h-dvh flex-col items-center justify-center bg-[#F4F5F6] dark:bg-[#0D0E11] text-[#111315] dark:text-[#F3F4F6] px-6">
+        <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#1648F5]/10 dark:bg-[#4D78FF]/15 text-[#1648F5] dark:text-[#4D78FF]">
+          <Shield className="h-6 w-6" />
+        </div>
+        <p className="font-display mt-3 text-[18px] font-bold tracking-[-0.02em]">
+          NisVoice
+        </p>
+        <p className="mt-1 text-[12px] text-[#6C737E] dark:text-slate-400">
+          Opening private on-device vault...
+        </p>
+      </div>
+    );
+  }
+
+  if (isLocked) {
+    return <LockOverlay />;
+  }
+
+  return (
+    <div className="flex h-dvh flex-col overflow-hidden bg-[#F4F5F6] dark:bg-[#0D0E11] text-[#111315] dark:text-[#F3F4F6]">
+      <main className="flex-1 overflow-y-auto nis-scroll safe-top">
+        <div className="mx-auto w-full max-w-md px-4 pt-1 pb-24">
+          {activeTab === "capture" && (
+            <CaptureTab
+              onEditDraft={(index, draft, onDraftSave) =>
+                setEditRequest({
+                  target: { mode: "draft", index, draft },
+                  onDraftSave,
+                })
+              }
+            />
+          )}
+          {activeTab === "today" && (
+            <TodayTab
+              onEditReminder={(entry) =>
+                setEditRequest({ target: { mode: "saved-reminder", entry } })
+              }
+            />
+          )}
+          {activeTab === "money" && (
+            <MoneyTab
+              onEditSpend={(entry) =>
+                setEditRequest({ target: { mode: "saved-spend", entry } })
+              }
+              onEditIou={(entry) =>
+                setEditRequest({ target: { mode: "saved-iou", entry } })
+              }
+            />
+          )}
+          {activeTab === "vault" && (
+            <VaultTab onOpenPrivacy={() => setShowPrivacyModal(true)} />
+          )}
+        </div>
+      </main>
+
+      {/* Floating Feedback Toast above BottomNav */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-[88px] left-1/2 z-40 w-[calc(100%-32px)] max-w-[416px] -translate-x-1/2 pointer-events-auto"
+        >
+          <div className="flex items-center justify-between gap-3 rounded-2xl border border-white/10 bg-[#111315] dark:bg-[#1E222B] px-3.5 py-2.5 text-white shadow-xl">
+            <span className="text-[12px] font-medium truncate">{toast.message}</span>
+            <div className="flex items-center gap-2 shrink-0">
+              {toast.undoDropId && (
+                <button
+                  type="button"
+                  onClick={() => void undoDrop(toast.undoDropId!)}
+                  className="inline-flex items-center gap-1 rounded-full bg-[#4D78FF] px-3 py-1 text-[11px] font-semibold text-white active:scale-95"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Undo
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={dismissToast}
+                aria-label="Dismiss toast"
+                className="rounded-full p-1 text-white/70 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <BottomNav
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        radarBadge={radarBadge}
+        splitsBadge={splitsBadge}
+      />
+
+      <EditEntrySheet
+        target={editRequest?.target ?? null}
+        onClose={() => setEditRequest(null)}
+        onSaveSpend={updateSpend}
+        onSaveIou={updateIou}
+        onSaveReminder={updateReminder}
+        onSaveDraft={(index, nextDraft) => {
+          editRequest?.onDraftSave?.(index, nextDraft);
+        }}
+      />
+
+      <PrivacySheetModal
+        open={showPrivacyModal}
+        onClose={() => setShowPrivacyModal(false)}
+      />
+    </div>
+  );
+}
+
+export function NisVoiceApp() {
+  return (
+    <NisVoiceProvider>
+      <NisVoiceShell />
+    </NisVoiceProvider>
+  );
+}
